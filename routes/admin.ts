@@ -11,6 +11,7 @@ import {
   updateGamificationConfig,
 } from '../controllers/admin/adminStatsController';
 import {
+  getStudentRecordsReport,
   getAttendanceAnalyticsReport,
   getFinancialAgingDebtorsReport,
   getAdmissionsFunnelReport,
@@ -248,6 +249,7 @@ import {
   getReportCardStudents,
   exportReportCardPdf,
   exportBatchReportCardsPdf,
+  sendStudentReportCardWhatsApp,
   saveReportCardCommentary,
   saveReportCardBehavioral,
   generateAiComments,
@@ -378,6 +380,7 @@ router.use(requireBranchAdmin);
 router.get('/stats', getAdminStats);
 router.get('/staff-activity', getStaffActivity);
 router.get('/reports/comprehensive', getComprehensiveReports);
+router.get('/reports/student-records', getStudentRecordsReport);
 router.get('/reports/attendance-analytics', getAttendanceAnalyticsReport);
 router.get('/reports/financial-aging', getFinancialAgingDebtorsReport);
 router.get('/reports/admissions-funnel', getAdmissionsFunnelReport);
@@ -670,6 +673,7 @@ router.post('/commentary/review', reviewCommentary);
 router.get('/report-cards/classes', getReportCardClasses);
 router.get('/report-cards/students', getReportCardStudents);
 router.get('/report-cards/export-pdf', exportReportCardPdf);
+router.post('/report-cards/send-whatsapp', sendStudentReportCardWhatsApp);
 router.get('/report-cards/export-batch-pdf', exportBatchReportCardsPdf);
 router.post('/report-cards/commentary', saveReportCardCommentary);
 router.post('/report-cards/behavioral', saveReportCardBehavioral);

@@ -12,6 +12,20 @@ export function normalizeNigerianPhone(raw?: string | null): string | null {
   return null;
 }
 
+/**
+ * Normalizes a parent phone / WhatsApp number to international digits (no leading '+')
+ * required by WhatsApp Cloud API and https://wa.me/<digits> links.
+ */
+export function formatWhatsAppNumber(raw?: string | null): string | null {
+  const ng = normalizeNigerianPhone(raw);
+  if (ng) return ng.replace(/^\+/, '');
+  const digits = digitsOnly(raw || '').replace(/^00+/, '');
+  if (digits.length >= 10 && digits.length <= 15) {
+    return digits;
+  }
+  return null;
+}
+
 export async function sendSms(
   to: string | null | undefined,
   text: string

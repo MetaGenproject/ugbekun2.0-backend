@@ -23,6 +23,12 @@ import {
 } from '../../lib/markParser';
 import { resolveGradingScale, calculateGradeFromRanges } from '../../lib/gradingService';
 import { saveSignatureBase64 } from '../onboarding/onboardingController';
+import { formatWhatsAppNumber } from '../../lib/smsService';
+import {
+  buildSharedReportCardToken,
+  verifySharedReportCardToken,
+  sendReportCardViaWhatsApp,
+} from '../../lib/whatsappService';
 import {
   resolveSchoolReportBranding,
   syncReportCardOnScoreSave,
@@ -35,6 +41,7 @@ import {
   resolveAssignedClassSubjects,
   buildReportCardRowsForStudent,
   selectBestTeacherAllocation,
+  termLabelForId,
 } from '../../lib/reportCardHelper';
 
 export function getRatingLabel(rating: number): string {
@@ -909,6 +916,25 @@ export async function getReportCardStudents(req: Request, res: Response): Promis
       resolveGradingScale(prisma, branchId, parsedClassId),
     ]);
 
+    const reportCardStudentSelect = {
+      id: true,
+      firstName: true,
+      lastName: true,
+      registerNo: true,
+      gender: true,
+      photo: true,
+      birthday: true,
+      mobileno: true,
+      parent: {
+        select: {
+          id: true,
+          name: true,
+          mobileno: true,
+          email: true,
+        },
+      },
+    };
+
     let enrolls = await prisma.enroll.findMany({
       where: {
         classId: parsedClassId,
@@ -919,15 +945,7 @@ export async function getReportCardStudents(req: Request, res: Response): Promis
       },
       include: {
         student: {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            registerNo: true,
-            gender: true,
-            photo: true,
-            birthday: true,
-          },
+          select: reportCardStudentSelect,
         },
       },
       orderBy: [{ student: { lastName: 'asc' } }, { id: 'desc' }],
@@ -958,15 +976,7 @@ export async function getReportCardStudents(req: Request, res: Response): Promis
           },
           include: {
             student: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
-                registerNo: true,
-                gender: true,
-                photo: true,
-                birthday: true,
-              },
+              select: reportCardStudentSelect,
             },
           },
           orderBy: [{ student: { lastName: 'asc' } }, { id: 'desc' }],
@@ -997,15 +1007,7 @@ export async function getReportCardStudents(req: Request, res: Response): Promis
           },
           include: {
             student: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
-                registerNo: true,
-                gender: true,
-                photo: true,
-                birthday: true,
-              },
+              select: reportCardStudentSelect,
             },
           },
           orderBy: [{ student: { lastName: 'asc' } }, { id: 'desc' }],
@@ -1260,6 +1262,8 @@ export async function getReportCardStudents(req: Request, res: Response): Promis
         birthday: st.birthday || null,
         admissionNo: st.registerNo || 'N/A',
         registerNo: st.registerNo,
+        parentName: (st as any).parent?.name || null,
+        parentPhone: (st as any).parent?.mobileno || (st as any).mobileno || null,
         className: cls?.name || 'Classroom',
         sectionName: sec?.name || 'Main',
         gender: st.gender || 'N/A',
@@ -1395,78 +1399,103 @@ export async function getReportCardStudents(req: Request, res: Response): Promis
 }
 
 /**
- * GET /api/admin/report-cards/export-pdf
+ * Shared single-student PDF compilation helper used by Download PDF,
+ * Admin WhatsApp dispatch, and signed shared PDF links.
  */
-export async function exportReportCardPdf(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
-  const { classId, sectionId, studentId, rankingType = 'full', rankingLimit = 3, sessionId: reqSessionId } = (req.query || {}) as any;
+async function compileAdminStudentReportCardPdf(params: {
+  branchId: number;
+  studentId: number;
+  classId: number;
+  sectionId: number;
+  sessionId?: number | null;
+  termId?: number;
+  stage?: string;
+  rankingType?: string;
+  rankingLimit?: number;
+}) {
+  const {
+    branchId,
+    studentId: parsedStudentId,
+    classId: parsedClassId,
+    sectionId: parsedSectionId,
+    sessionId: reqSessionId,
+    termId: reqTermId,
+    stage: reqStage,
+    rankingType = 'full',
+    rankingLimit = 3,
+  } = params;
 
-  if (!classId || !sectionId || !studentId) {
-    return res.status(400).json({ success: false, message: 'classId, sectionId, and studentId are required.' });
+  const studentEnroll = await prisma.enroll.findFirst({
+    where: {
+      studentId: parsedStudentId,
+      classId: parsedClassId,
+      branchId,
+    },
+    orderBy: { sessionId: 'desc' },
+    select: { sessionId: true },
+  });
+
+  const sessionId = reqSessionId
+    ? Number(reqSessionId)
+    : (studentEnroll?.sessionId || (await resolveReportCardSession(branchId)));
+
+  const student = await prisma.student.findFirst({
+    where: { id: parsedStudentId, branchId },
+    include: {
+      branch: { select: { name: true, code: true } },
+      parent: { select: { id: true, name: true, mobileno: true, email: true } },
+    },
+  });
+
+  if (!student) {
+    return null;
   }
 
-  try {
-    const parsedStudentId = Number(studentId);
-    const parsedClassId = Number(classId);
-    const parsedSectionId = Number(sectionId);
+  const parsedTermId = reqTermId ? Number(reqTermId) : 1;
+  const termLabel = termLabelForId(parsedTermId);
 
-    const studentEnroll = await prisma.enroll.findFirst({
-      where: {
-        studentId: parsedStudentId,
-        classId: parsedClassId,
-        ...(branchId ? { branchId } : {}),
-      },
-      orderBy: { sessionId: 'desc' },
-      select: { sessionId: true },
-    });
+  const [cls, sec, sess, baseBranding, attendanceRes] = await Promise.all([
+    prisma.class.findUnique({ where: { id: parsedClassId }, select: { name: true, isEcd: true, usesScores: true } }),
+    prisma.section.findUnique({ where: { id: parsedSectionId }, select: { name: true } }),
+    prisma.schoolYear.findUnique({ where: { id: sessionId }, select: { schoolYear: true } }),
+    resolveSchoolReportBranding(prisma, branchId, {
+      classId: parsedClassId,
+      sectionId: parsedSectionId,
+      sessionId,
+    }),
+    listSubmittedAttendance(prisma, {
+      studentIds: [parsedStudentId],
+      classId: parsedClassId,
+      sectionId: parsedSectionId,
+      sessionId,
+      branchId,
+    }),
+  ]);
 
-    const sessionId = reqSessionId
-      ? Number(reqSessionId)
-      : (studentEnroll?.sessionId || (await resolveReportCardSession(branchId)));
+  const schoolBranding = {
+    ...baseBranding,
+    ...(reqTermId ? { currentTerm: termLabel } : {}),
+  };
 
-    const student = await prisma.student.findUnique({
-      where: { id: parsedStudentId },
-      include: { branch: { select: { name: true, code: true } } },
-    });
+  const className = cls?.name || 'Classroom';
+  const sectionName = sec?.name || 'Main';
+  const sessionName = sess?.schoolYear || schoolBranding.academicSession || 'Active Session';
+  const formTeacherName = schoolBranding.classTeacherName || 'Form Teacher';
+  const safeLastName = (student.lastName || 'Student').replace(/\s+/g, '_');
+  const safeFirstName = (student.firstName || 'Record').replace(/\s+/g, '_');
 
-    if (!student) {
-      return res.status(404).json({ success: false, message: 'Student not found.' });
-    }
+  const attByStudent = summarizeSubmittedAttendanceByStudent(attendanceRes.logs);
+  const attSummary = attByStudent.get(parsedStudentId) || summarizeSubmittedLogs([]);
+  const studentAttendance = {
+    present: attSummary.inAttendance,
+    absent: attSummary.absentCount,
+    late: attSummary.lateCount,
+    totalDays: attSummary.totalDays,
+  };
 
-    const [cls, sec, sess, schoolBranding, attendanceRes] = await Promise.all([
-      prisma.class.findUnique({ where: { id: parsedClassId }, select: { name: true, isEcd: true, usesScores: true } }),
-      prisma.section.findUnique({ where: { id: parsedSectionId }, select: { name: true } }),
-      prisma.schoolYear.findUnique({ where: { id: sessionId }, select: { schoolYear: true } }),
-      resolveSchoolReportBranding(prisma, branchId!, {
-        classId: parsedClassId,
-        sectionId: parsedSectionId,
-        sessionId,
-      }),
-      listSubmittedAttendance(prisma, {
-        studentIds: [parsedStudentId],
-        classId: parsedClassId,
-        sectionId: parsedSectionId,
-        sessionId,
-        branchId,
-      }),
-    ]);
-
-    const className = cls?.name || 'Classroom';
-    const sectionName = sec?.name || 'Main';
-    const sessionName = sess?.schoolYear || schoolBranding.academicSession || 'Active Session';
-    const formTeacherName = schoolBranding.classTeacherName || 'Form Teacher';
-
-    const attByStudent = summarizeSubmittedAttendanceByStudent(attendanceRes.logs);
-    const attSummary = attByStudent.get(parsedStudentId) || summarizeSubmittedLogs([]);
-    const studentAttendance = {
-      present: attSummary.inAttendance,
-      absent: attSummary.absentCount,
-      late: attSummary.lateCount,
-      totalDays: attSummary.totalDays,
-    };
-
-    if (cls?.usesScores === false) {
-      const subjectComments = await prisma.subjectCommentAssessment.findMany({
+  if (cls?.usesScores === false) {
+    const [subjectComments, commentary, mont] = await Promise.all([
+      prisma.subjectCommentAssessment.findMany({
         where: {
           studentId: parsedStudentId,
           classId: parsedClassId,
@@ -1475,115 +1504,131 @@ export async function exportReportCardPdf(req: Request, res: Response): Promise<
         },
         include: { subject: { select: { name: true, subjectCode: true } } },
         orderBy: { subject: { name: 'asc' } },
-      });
-
-      const commentary = await prisma.studentCommentary.findFirst({
+      }),
+      prisma.studentCommentary.findFirst({
         where: { studentId: parsedStudentId, sessionId, branchId },
-      });
-
-      const mont = await prisma.montessoriAssessment.findFirst({
+      }),
+      prisma.montessoriAssessment.findFirst({
         where: { studentId: parsedStudentId, sessionId, branchId },
-      });
-
-      const pdfBuffer = await generateCommentBasedReportCardPdf({
-        schoolName: schoolBranding.schoolName,
-        branchCode: schoolBranding.branchCode,
-        schoolBranding,
-        studentName: `${student.lastName}, ${student.firstName}`,
-        photo: student.photo,
-        gender: student.gender,
-        birthday: student.birthday,
-        attendance: studentAttendance,
-        registerNo: student.registerNo,
-        className,
-        sectionName,
-        sessionName,
-        examName: schoolBranding.currentTerm || 'Developmental Evaluation',
-        subjectComments: subjectComments.map((sc) => ({
-          subjectName: sc.subject?.name || 'Subject',
-          comment: sc.comment,
-          rating: sc.rating,
-          ratingLabel: getRatingLabel(sc.rating),
-        })),
-        teacherComment: commentary?.remark || mont?.narrativeComment || 'Pupil displays steady qualitative developmental progression.',
-        principalComment: commentary?.reviewNotes || 'Demonstrating positive qualitative developmental milestones.',
-        nextTermFees: schoolBranding.nextTermFees,
-        resumptionDate: schoolBranding.resumptionDate,
-        formTeacherName,
-        principalName: schoolBranding.principalName,
-      });
-
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader(
-        'Content-Disposition',
-        `attachment; filename="report_card_${student.lastName}_${student.firstName}.pdf"`
-      );
-      return res.send(pdfBuffer);
-    }
-
-    if (cls?.isEcd) {
-      const [assessment, comm] = await Promise.all([
-        prisma.montessoriAssessment.findFirst({
-          where: {
-            studentId: parsedStudentId,
-            classId: parsedClassId,
-            sectionId: parsedSectionId,
-            sessionId,
-            branchId,
-          },
-          include: { exam: { select: { name: true, resumptionDate: true } } },
-        }),
-        prisma.studentCommentary.findFirst({
-          where: { studentId: parsedStudentId, sessionId, branchId },
-        }),
-      ]);
-
-      const pdfBuffer = await generateMontessoriReportCardPdf({
-        schoolName: schoolBranding.schoolName,
-        branchCode: schoolBranding.branchCode,
-        schoolBranding,
-        studentName: `${student.lastName}, ${student.firstName}`,
-        photo: student.photo,
-        gender: student.gender,
-        birthday: student.birthday,
-        attendance: studentAttendance,
-        registerNo: student.registerNo,
-        className,
-        sectionName,
-        sessionName,
-        examName: assessment?.exam?.name || schoolBranding.currentTerm || 'Term Evaluation',
-        assessment: assessment || {},
-        teacherComment: comm?.remark || assessment?.narrativeComment || '',
-        principalComment: comm?.reviewNotes || '',
-        resumptionDate: schoolBranding.resumptionDate !== 'To Be Announced' ? schoolBranding.resumptionDate : (assessment?.exam?.resumptionDate || null),
-        nextTermFees: schoolBranding.nextTermFees,
-        formTeacherName,
-        principalName: schoolBranding.principalName,
-      });
-
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader(
-        'Content-Disposition',
-        `attachment; filename="report_card_${student.lastName}_${student.firstName}.pdf"`
-      );
-      return res.send(pdfBuffer);
-    }
-
-    const [dbMatrix, gradingScale] = await Promise.all([
-      resolveClassEvaluationMatrix(prisma, branchId, parsedClassId),
-      resolveGradingScale(prisma, branchId, parsedClassId),
+      }),
     ]);
-    const requestedStage = String((req.query as any)?.stage || 'FULL').toUpperCase();
 
-    const assignedSubjects = await resolveAssignedClassSubjects(prisma, {
-      classId: parsedClassId,
-      sectionId: parsedSectionId,
+    const pdfBuffer = (await generateCommentBasedReportCardPdf({
+      schoolName: schoolBranding.schoolName,
+      branchCode: schoolBranding.branchCode,
+      schoolBranding,
+      studentName: `${student.lastName}, ${student.firstName}`,
+      photo: student.photo,
+      gender: student.gender,
+      birthday: student.birthday,
+      attendance: studentAttendance,
+      registerNo: student.registerNo,
+      className,
+      sectionName,
+      sessionName,
+      examName: schoolBranding.currentTerm || 'Developmental Evaluation',
+      subjectComments: subjectComments.map((sc) => ({
+        subjectName: sc.subject?.name || 'Subject',
+        comment: sc.comment,
+        rating: sc.rating,
+        ratingLabel: getRatingLabel(sc.rating),
+      })),
+      teacherComment: commentary?.remark || mont?.narrativeComment || 'Pupil displays steady qualitative developmental progression.',
+      principalComment: commentary?.reviewNotes || 'Demonstrating positive qualitative developmental milestones.',
+      nextTermFees: schoolBranding.nextTermFees,
+      resumptionDate: schoolBranding.resumptionDate,
+      formTeacherName,
+      principalName: schoolBranding.principalName,
+    })) as Buffer;
+
+    return {
+      pdfBuffer,
+      filename: `Report_Card_${safeLastName}_${safeFirstName}.pdf`,
+      student,
+      className,
+      sectionName,
+      sessionName,
       sessionId,
-      branchId,
-    });
-    const assignedSubjectIds = assignedSubjects.map((s) => s.subjectId);
+      termId: parsedTermId,
+      termLabel: schoolBranding.currentTerm || termLabel,
+      activeStage: 'QUALITATIVE',
+      overallAverage: null as number | null,
+      schoolBranding,
+    };
+  }
 
-    const rawMarks = await prisma.mark.findMany({
+  if (cls?.isEcd) {
+    const [assessment, comm] = await Promise.all([
+      prisma.montessoriAssessment.findFirst({
+        where: {
+          studentId: parsedStudentId,
+          classId: parsedClassId,
+          sectionId: parsedSectionId,
+          sessionId,
+          branchId,
+        },
+        include: { exam: { select: { name: true, resumptionDate: true } } },
+      }),
+      prisma.studentCommentary.findFirst({
+        where: { studentId: parsedStudentId, sessionId, branchId },
+      }),
+    ]);
+
+    const pdfBuffer = (await generateMontessoriReportCardPdf({
+      schoolName: schoolBranding.schoolName,
+      branchCode: schoolBranding.branchCode,
+      schoolBranding,
+      studentName: `${student.lastName}, ${student.firstName}`,
+      photo: student.photo,
+      gender: student.gender,
+      birthday: student.birthday,
+      attendance: studentAttendance,
+      registerNo: student.registerNo,
+      className,
+      sectionName,
+      sessionName,
+      examName: assessment?.exam?.name || schoolBranding.currentTerm || 'Term Evaluation',
+      assessment: assessment || {},
+      teacherComment: comm?.remark || assessment?.narrativeComment || '',
+      principalComment: comm?.reviewNotes || '',
+      resumptionDate: schoolBranding.resumptionDate !== 'To Be Announced' ? schoolBranding.resumptionDate : (assessment?.exam?.resumptionDate || null),
+      nextTermFees: schoolBranding.nextTermFees,
+      formTeacherName,
+      principalName: schoolBranding.principalName,
+    })) as Buffer;
+
+    return {
+      pdfBuffer,
+      filename: `Report_Card_${safeLastName}_${safeFirstName}_ECD.pdf`,
+      student,
+      className,
+      sectionName,
+      sessionName,
+      sessionId,
+      termId: parsedTermId,
+      termLabel: schoolBranding.currentTerm || termLabel,
+      activeStage: 'ECD',
+      overallAverage: null as number | null,
+      schoolBranding,
+    };
+  }
+
+  const [dbMatrix, gradingScale] = await Promise.all([
+    resolveClassEvaluationMatrix(prisma, branchId, parsedClassId),
+    resolveGradingScale(prisma, branchId, parsedClassId),
+  ]);
+  const requestedStage = String(reqStage || 'FULL').toUpperCase();
+
+  const assignedSubjects = await resolveAssignedClassSubjects(prisma, {
+    classId: parsedClassId,
+    sectionId: parsedSectionId,
+    sessionId,
+    branchId,
+  });
+  const assignedSubjectIds = assignedSubjects.map((s) => s.subjectId);
+
+  const [rawMarks, rawClassMarks, enrolls, comm, montAssessment] = await Promise.all([
+    prisma.mark.findMany({
       where: {
         studentId: parsedStudentId,
         classId: parsedClassId,
@@ -1595,10 +1640,8 @@ export async function exportReportCardPdf(req: Request, res: Response): Promise<
         subject: { select: { id: true, name: true, subjectCode: true } },
         exam: { select: { name: true, resumptionDate: true } },
       },
-    });
-    const marks = consolidateMarksByStudentAndSubject(rawMarks, dbMatrix);
-
-    const rawClassMarks = await prisma.mark.findMany({
+    }),
+    prisma.mark.findMany({
       where: {
         classId: parsedClassId,
         sectionId: parsedSectionId,
@@ -1607,156 +1650,362 @@ export async function exportReportCardPdf(req: Request, res: Response): Promise<
         ...(assignedSubjectIds.length > 0 ? { subjectId: { in: assignedSubjectIds } } : {}),
       },
       select: { id: true, examId: true, subjectId: true, mark: true, cbtMark: true, absent: true, studentId: true },
-    });
-    const allClassMarks = consolidateMarksByStudentAndSubject(rawClassMarks, dbMatrix);
-
-    const {
-      activeStage,
-      activeColumns,
-      activeMaxMarks,
-      isCaOnlyStage,
-    } = resolveEffectiveMatrixStageForMarks(
-      dbMatrix,
-      requestedStage,
-      allClassMarks.length > 0 ? allClassMarks : marks
-    );
-    const isMidTerm = isCaOnlyStage && activeStage !== 'COMBINED_CA' && activeStage !== 'CA_ONLY';
-
-    const avgMap: Record<string, { sum: number; count: number }> = {};
-    allClassMarks.forEach((m) => {
-      const k = String(m.subjectId);
-      if (!avgMap[k]) avgMap[k] = { sum: 0, count: 0 };
-      const mapped = mapStudentMarkToMatrix(m, dbMatrix, activeStage);
-      if (mapped.hasValidScore) {
-        avgMap[k].sum += mapped.stageTotal;
-        avgMap[k].count += 1;
-      }
-    });
-
-    const builtSingle = buildReportCardRowsForStudent({
-      assignedSubjects,
-      studentMarks: marks,
-      dbMatrix,
-      activeStage,
-      activeMaxMarks,
-      isCombinedCaScope: isCaOnlyStage,
-      classSubjectTotals: avgMap,
-    });
-    const totalSum = builtSingle.sum;
-    const marksCount = builtSingle.count;
-    const reportCard = builtSingle.rows;
-
-    const rawAverage = marksCount > 0 ? Number((totalSum / marksCount).toFixed(1)) : 0;
-    const overallAverage =
-      marksCount > 0 && builtSingle.maxMarksSum > 0
-        ? Number(((totalSum / builtSingle.maxMarksSum) * 100).toFixed(1))
-        : marksCount > 0 && activeMaxMarks > 0
-          ? Number((((totalSum / marksCount) / activeMaxMarks) * 100).toFixed(1))
-          : rawAverage;
-
-    const enrolls = await prisma.enroll.findMany({
+    }),
+    prisma.enroll.findMany({
       where: { classId: parsedClassId, sectionId: parsedSectionId, sessionId, branchId },
       select: { studentId: true },
-    });
-    const studentIds = enrolls.map((e) => e.studentId);
-    const aggMap: Record<number, any> = {};
-    studentIds.forEach((id) => {
-      aggMap[id] = { sum: 0, count: 0 };
-    });
-    allClassMarks.forEach((m) => {
-      if (aggMap[m.studentId]) {
-        const mapped = mapStudentMarkToMatrix(m, dbMatrix, activeStage);
-        if (mapped.hasValidScore) {
-          aggMap[m.studentId].sum += mapped.stageTotal;
-          aggMap[m.studentId].count += 1;
-        }
+    }),
+    prisma.studentCommentary.findFirst({
+      where: { studentId: parsedStudentId, sessionId, branchId },
+    }),
+    prisma.montessoriAssessment.findFirst({
+      where: { studentId: parsedStudentId, sessionId, branchId },
+      orderBy: { id: 'desc' },
+    }),
+  ]);
+
+  const marks = consolidateMarksByStudentAndSubject(rawMarks, dbMatrix);
+  const allClassMarks = consolidateMarksByStudentAndSubject(rawClassMarks, dbMatrix);
+
+  const {
+    activeStage,
+    activeColumns,
+    activeMaxMarks,
+    isCaOnlyStage,
+  } = resolveEffectiveMatrixStageForMarks(
+    dbMatrix,
+    requestedStage,
+    allClassMarks.length > 0 ? allClassMarks : marks
+  );
+  const isMidTerm = isCaOnlyStage && activeStage !== 'COMBINED_CA' && activeStage !== 'CA_ONLY';
+
+  const avgMap: Record<string, { sum: number; count: number }> = {};
+  allClassMarks.forEach((m) => {
+    const k = String(m.subjectId);
+    if (!avgMap[k]) avgMap[k] = { sum: 0, count: 0 };
+    const mapped = mapStudentMarkToMatrix(m, dbMatrix, activeStage);
+    if (mapped.hasValidScore) {
+      avgMap[k].sum += mapped.stageTotal;
+      avgMap[k].count += 1;
+    }
+  });
+
+  const builtSingle = buildReportCardRowsForStudent({
+    assignedSubjects,
+    studentMarks: marks,
+    dbMatrix,
+    activeStage,
+    activeMaxMarks,
+    isCombinedCaScope: isCaOnlyStage,
+    classSubjectTotals: avgMap,
+  });
+  const totalSum = builtSingle.sum;
+  const marksCount = builtSingle.count;
+  const reportCard = builtSingle.rows;
+
+  const rawAverage = marksCount > 0 ? Number((totalSum / marksCount).toFixed(1)) : 0;
+  const overallAverage =
+    marksCount > 0 && builtSingle.maxMarksSum > 0
+      ? Number(((totalSum / builtSingle.maxMarksSum) * 100).toFixed(1))
+      : marksCount > 0 && activeMaxMarks > 0
+        ? Number((((totalSum / marksCount) / activeMaxMarks) * 100).toFixed(1))
+        : rawAverage;
+
+  const studentIds = enrolls.map((e) => e.studentId);
+  const aggMap: Record<number, any> = {};
+  studentIds.forEach((id) => {
+    aggMap[id] = { sum: 0, count: 0 };
+  });
+  allClassMarks.forEach((m) => {
+    if (aggMap[m.studentId]) {
+      const mapped = mapStudentMarkToMatrix(m, dbMatrix, activeStage);
+      if (mapped.hasValidScore) {
+        aggMap[m.studentId].sum += mapped.stageTotal;
+        aggMap[m.studentId].count += 1;
       }
+    }
+  });
+  const scoreRankList = studentIds
+    .map((id) => ({
+      id,
+      avg: aggMap[id]?.count > 0 ? aggMap[id].sum / aggMap[id].count : 0,
+    }))
+    .sort((a, b) => b.avg - a.avg);
+
+  const rankIdx = scoreRankList.findIndex((s) => s.id === parsedStudentId);
+  const effectiveRankingType =
+    schoolBranding.showPosition === false
+      ? 'hidden'
+      : rankingType || schoolBranding.rankingType || 'full';
+  const effectiveRankingLimit = Number(rankingLimit || schoolBranding.rankingLimit || 3);
+  const showPositionOnCard = effectiveRankingType !== 'hidden' && schoolBranding.showPosition !== false;
+  const rank = isCaOnlyStage || !showPositionOnCard ? null : (rankIdx !== -1 ? rankIdx + 1 : null);
+
+  const defaults = buildDefaultRemarksForAverage(overallAverage, student.firstName || 'Student');
+
+  const pdfBuffer = (await generateReportCardPdf({
+    schoolName: schoolBranding.schoolName,
+    branchCode: schoolBranding.branchCode,
+    schoolBranding: { ...schoolBranding, showPosition: showPositionOnCard, rankingType: effectiveRankingType },
+    studentName: `${student.lastName}, ${student.firstName}`,
+    photo: student.photo,
+    gender: student.gender,
+    birthday: student.birthday,
+    attendance: studentAttendance,
+    registerNo: student.registerNo,
+    className,
+    sectionName,
+    sessionName,
+    termName: schoolBranding.currentTerm,
+    reportCard,
+    overallAverage,
+    commentary: comm?.remark || defaults.teacherComment,
+    teacherComment: comm?.remark || defaults.teacherComment,
+    principalComment: comm?.reviewNotes || defaults.principalComment,
+    rank,
+    totalClassStudents: studentIds.length,
+    rankingType: effectiveRankingType,
+    rankingLimit: effectiveRankingLimit,
+    showPosition: showPositionOnCard,
+    resumptionDate: schoolBranding.resumptionDate !== 'To Be Announced' ? schoolBranding.resumptionDate : (marks[0]?.exam?.resumptionDate || null),
+    nextTermFees: schoolBranding.nextTermFees,
+    formTeacherName,
+    principalName: schoolBranding.principalName,
+    gradingRanges: gradingScale.ranges,
+    isMidTerm,
+    stage: activeStage,
+    assessmentComponents: activeColumns,
+    maxTotal: activeMaxMarks,
+    assessment: montAssessment || {},
+    psychomotor: {
+      writingMastery: montAssessment?.writingMastery || 'AC',
+      drawingCapability: montAssessment?.drawingCapability || 'AC',
+      physicalCoordination: montAssessment?.physicalCoordination || 'AC',
+      motorSkillProgression: montAssessment?.motorSkillProgression || 'AC',
+    },
+    affective: {
+      generalPunctuality: montAssessment?.generalPunctuality || 'AC',
+      peerRespect: montAssessment?.peerRespect || 'AC',
+      aestheticNeatness: montAssessment?.aestheticNeatness || 'AC',
+      activeGroupParticipation: montAssessment?.activeGroupParticipation || 'AC',
+    },
+  })) as Buffer;
+
+  return {
+    pdfBuffer,
+    filename: `Report_Card_${safeLastName}_${safeFirstName}_${activeStage}.pdf`,
+    student,
+    className,
+    sectionName,
+    sessionName,
+    sessionId,
+    termId: parsedTermId,
+    termLabel: schoolBranding.currentTerm || termLabel,
+    activeStage,
+    overallAverage,
+    schoolBranding,
+  };
+}
+
+/**
+ * GET /api/admin/report-cards/export-pdf
+ */
+export async function exportReportCardPdf(req: Request, res: Response): Promise<Response | void> {
+  const branchId = req.branchId;
+  const { classId, sectionId, studentId, rankingType = 'full', rankingLimit = 3, sessionId: reqSessionId, stage, termId } = (req.query || {}) as any;
+
+  if (!classId || !sectionId || !studentId || !branchId) {
+    return res.status(400).json({ success: false, message: 'classId, sectionId, and studentId are required.' });
+  }
+
+  try {
+    const compiled = await compileAdminStudentReportCardPdf({
+      branchId,
+      studentId: Number(studentId),
+      classId: Number(classId),
+      sectionId: Number(sectionId),
+      sessionId: reqSessionId ? Number(reqSessionId) : null,
+      termId: termId ? Number(termId) : undefined,
+      stage: stage ? String(stage) : undefined,
+      rankingType: String(rankingType),
+      rankingLimit: Number(rankingLimit) || 3,
     });
-    const scoreRankList = studentIds
-      .map((id) => ({
-        id,
-        avg: aggMap[id]?.count > 0 ? aggMap[id].sum / aggMap[id].count : 0,
-      }))
-      .sort((a, b) => b.avg - a.avg);
 
-    const rankIdx = scoreRankList.findIndex((s) => s.id === parsedStudentId);
-    const effectiveRankingType =
-      schoolBranding.showPosition === false
-        ? 'hidden'
-        : (req.query as any)?.rankingType || schoolBranding.rankingType || 'full';
-    const effectiveRankingLimit = Number((req.query as any)?.rankingLimit || schoolBranding.rankingLimit || 3);
-    const showPositionOnCard = effectiveRankingType !== 'hidden' && schoolBranding.showPosition !== false;
-    const rank = isCaOnlyStage || !showPositionOnCard ? null : (rankIdx !== -1 ? rankIdx + 1 : null);
-
-    const [comm, montAssessment] = await Promise.all([
-      prisma.studentCommentary.findFirst({
-        where: { studentId: parsedStudentId, sessionId, branchId },
-      }),
-      prisma.montessoriAssessment.findFirst({
-        where: { studentId: parsedStudentId, sessionId, branchId },
-        orderBy: { id: 'desc' },
-      }),
-    ]);
-
-    const defaults = buildDefaultRemarksForAverage(overallAverage, student.firstName || 'Student');
-
-    const pdfBuffer = await generateReportCardPdf({
-      schoolName: schoolBranding.schoolName,
-      branchCode: schoolBranding.branchCode,
-      schoolBranding: { ...schoolBranding, showPosition: showPositionOnCard, rankingType: effectiveRankingType },
-      studentName: `${student.lastName}, ${student.firstName}`,
-      photo: student.photo,
-      gender: student.gender,
-      birthday: student.birthday,
-      attendance: studentAttendance,
-      registerNo: student.registerNo,
-      className,
-      sectionName,
-      sessionName,
-      termName: schoolBranding.currentTerm,
-      reportCard,
-      overallAverage,
-      commentary: comm?.remark || defaults.teacherComment,
-      teacherComment: comm?.remark || defaults.teacherComment,
-      principalComment: comm?.reviewNotes || defaults.principalComment,
-      rank,
-      totalClassStudents: studentIds.length,
-      rankingType: effectiveRankingType,
-      rankingLimit: effectiveRankingLimit,
-      showPosition: showPositionOnCard,
-      resumptionDate: schoolBranding.resumptionDate !== 'To Be Announced' ? schoolBranding.resumptionDate : (marks[0]?.exam?.resumptionDate || null),
-      nextTermFees: schoolBranding.nextTermFees,
-      formTeacherName,
-      principalName: schoolBranding.principalName,
-      gradingRanges: gradingScale.ranges,
-      isMidTerm,
-      stage: activeStage,
-      assessmentComponents: activeColumns,
-      maxTotal: activeMaxMarks,
-      assessment: montAssessment || {},
-      psychomotor: {
-        writingMastery: montAssessment?.writingMastery || 'AC',
-        drawingCapability: montAssessment?.drawingCapability || 'AC',
-        physicalCoordination: montAssessment?.physicalCoordination || 'AC',
-        motorSkillProgression: montAssessment?.motorSkillProgression || 'AC',
-      },
-      affective: {
-        generalPunctuality: montAssessment?.generalPunctuality || 'AC',
-        peerRespect: montAssessment?.peerRespect || 'AC',
-        aestheticNeatness: montAssessment?.aestheticNeatness || 'AC',
-        activeGroupParticipation: montAssessment?.activeGroupParticipation || 'AC',
-      },
-    });
+    if (!compiled) {
+      return res.status(404).json({ success: false, message: 'Student not found.' });
+    }
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="report_card_${student.lastName}_${student.firstName}.pdf"`
+      `attachment; filename="report_card_${compiled.student.lastName}_${compiled.student.firstName}.pdf"`
     );
-    return res.send(pdfBuffer);
+    return res.send(compiled.pdfBuffer);
   } catch (error) {
     console.error('[ADMIN REPORT CARDS] Single PDF export error:', error);
     return res.status(500).json({ success: false, message: 'Failed to generate report card PDF.' });
+  }
+}
+
+/**
+ * POST /api/admin/report-cards/send-whatsapp
+ * Compiles the student's selected stage report card PDF and sends it to the linked parent's WhatsApp number.
+ */
+export async function sendStudentReportCardWhatsApp(req: Request, res: Response): Promise<Response | void> {
+  const branchId = req.branchId;
+  const {
+    studentId,
+    classId,
+    sectionId,
+    sessionId: reqSessionId,
+    termId,
+    stage,
+    rankingType = 'full',
+    rankingLimit = 3,
+    phone: overridePhone,
+  } = (req.body || {}) as any;
+
+  if (!branchId || !studentId || !classId || !sectionId) {
+    return res.status(400).json({
+      success: false,
+      message: 'studentId, classId, and sectionId are required.',
+    });
+  }
+
+  try {
+    const compiled = await compileAdminStudentReportCardPdf({
+      branchId,
+      studentId: Number(studentId),
+      classId: Number(classId),
+      sectionId: Number(sectionId),
+      sessionId: reqSessionId ? Number(reqSessionId) : null,
+      termId: termId ? Number(termId) : undefined,
+      stage: stage ? String(stage) : undefined,
+      rankingType: String(rankingType),
+      rankingLimit: Number(rankingLimit) || 3,
+    });
+
+    if (!compiled) {
+      return res.status(404).json({ success: false, message: 'Student not found in your school branch.' });
+    }
+
+    const rawPhone =
+      (overridePhone && String(overridePhone).trim()) ||
+      compiled.student.parent?.mobileno ||
+      compiled.student.mobileno ||
+      null;
+
+    if (!formatWhatsAppNumber(rawPhone)) {
+      return res.status(400).json({
+        success: false,
+        message: `No valid parent WhatsApp/phone number is linked to ${compiled.student.firstName} ${compiled.student.lastName}. Please update the parent's phone number first.`,
+      });
+    }
+
+    const token = buildSharedReportCardToken({
+      branchId,
+      studentId: compiled.student.id,
+      classId: Number(classId),
+      sectionId: Number(sectionId),
+      sessionId: compiled.sessionId,
+      termId: compiled.termId,
+      stage: compiled.activeStage,
+      rankingType: String(rankingType),
+      rankingLimit: Number(rankingLimit) || 3,
+    });
+
+    const backendBase =
+      process.env.BACKEND_PUBLIC_URL?.replace(/\/+$/, '') ||
+      `${req.protocol}://${req.get('host')}`;
+    const sharedPdfUrl = `${backendBase}/api/public/report-cards/shared?token=${encodeURIComponent(token)}`;
+
+    const stageLabel =
+      compiled.activeStage === 'COMBINED_CA'
+        ? 'Combined CA'
+        : compiled.activeStage === 'FULL'
+          ? 'Terminal'
+          : compiled.activeStage;
+
+    const delivery = await sendReportCardViaWhatsApp({
+      recipientPhoneRaw: rawPhone,
+      parentName: compiled.student.parent?.name || null,
+      studentName: `${compiled.student.firstName} ${compiled.student.lastName}`.trim(),
+      schoolName: compiled.schoolBranding.schoolName,
+      className: `${compiled.className} (${compiled.sectionName})`,
+      termLabel: compiled.termLabel,
+      stageLabel,
+      overallAverage: compiled.overallAverage,
+      pdfBuffer: compiled.pdfBuffer,
+      filename: compiled.filename,
+      sharedPdfUrl,
+    });
+
+    await prisma.systemAuditLog
+      .create({
+        data: {
+          actor: `admin:${req.userId || branchId}`,
+          actorId: req.userId || null,
+          action: 'REPORT_CARD_WHATSAPP_SENT',
+          entity: `Student:${compiled.student.id}`,
+          details: `Dispatched ${compiled.activeStage} report card PDF (branch ${branchId}) to ${delivery.recipientPhone} via ${delivery.provider}`,
+          ipAddress: req.ip || null,
+        },
+      })
+      .catch(() => {});
+
+    return res.json({
+      success: true,
+      ...delivery,
+      parentName: compiled.student.parent?.name || null,
+      studentName: `${compiled.student.firstName} ${compiled.student.lastName}`.trim(),
+    });
+  } catch (error: any) {
+    console.error('[ADMIN REPORT CARDS] WhatsApp send error:', error);
+    return res.status(500).json({
+      success: false,
+      message: error?.message || 'Failed to send report card via WhatsApp.',
+    });
+  }
+}
+
+/**
+ * GET /api/public/report-cards/shared?token=...
+ * Streams a signed student report card PDF referenced in WhatsApp delivery links.
+ */
+export async function downloadSharedReportCardPdf(req: Request, res: Response): Promise<Response | void> {
+  const token = String((req.query as any)?.token || '').trim();
+  if (!token) {
+    return res.status(400).json({ success: false, message: 'Share token is required.' });
+  }
+
+  const payload = verifySharedReportCardToken(token);
+  if (!payload) {
+    return res.status(401).json({ success: false, message: 'Invalid or expired report card share link.' });
+  }
+
+  try {
+    const compiled = await compileAdminStudentReportCardPdf({
+      branchId: payload.branchId,
+      studentId: payload.studentId,
+      classId: payload.classId,
+      sectionId: payload.sectionId,
+      sessionId: payload.sessionId,
+      termId: payload.termId,
+      stage: payload.stage,
+      rankingType: payload.rankingType || 'full',
+      rankingLimit: Number(payload.rankingLimit || 3),
+    });
+
+    if (!compiled) {
+      return res.status(404).json({ success: false, message: 'Report card not found.' });
+    }
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${compiled.filename}"`);
+    return res.send(compiled.pdfBuffer);
+  } catch (error) {
+    console.error('[PUBLIC REPORT CARDS] Shared PDF error:', error);
+    return res.status(500).json({ success: false, message: 'Failed to load shared report card PDF.' });
   }
 }
 
