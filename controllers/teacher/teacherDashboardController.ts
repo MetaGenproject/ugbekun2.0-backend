@@ -540,6 +540,7 @@ export async function getRoster(req: Request, res: Response): Promise<Response |
     if (search && String(search).trim() !== '') {
       const q = String(search).trim();
       whereCondition.student = {
+        active: true,
         OR: [
           { firstName: { contains: q, mode: 'insensitive' } },
           { lastName: { contains: q, mode: 'insensitive' } },

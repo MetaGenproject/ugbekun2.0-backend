@@ -2544,6 +2544,7 @@ export async function getAttritionDashboard(req: Request, res: Response): Promis
       where: {
         OR: orConditions,
         isAlumni: 0,
+        student: { active: true },
       },
       select: { studentId: true },
     });
@@ -3416,6 +3417,7 @@ export async function getTeacherMarksEntry(req: Request, res: Response): Promise
     const enrollWhere: any = {
       classId: cId,
       isAlumni: 0,
+      student: { active: true },
       sessionId: activeSession,
       ...(branchId ? { branchId } : {}),
     };
@@ -3452,7 +3454,13 @@ export async function getTeacherMarksEntry(req: Request, res: Response): Promise
 
     if (enrolls.length === 0) {
       enrolls = await prisma.enroll.findMany({
-        where: { classId: cId, isAlumni: 0, ...(secId ? { sectionId: secId } : {}), ...(branchId ? { branchId } : {}) },
+        where: {
+          classId: cId,
+          isAlumni: 0,
+          student: { active: true },
+          ...(secId ? { sectionId: secId } : {}),
+          ...(branchId ? { branchId } : {}),
+        },
         include: {
           student: {
             select: { id: true, firstName: true, lastName: true, registerNo: true, gender: true, photo: true },
@@ -3692,6 +3700,7 @@ export async function getTeacherSubjectComments(req: Request, res: Response): Pr
     const enrollWhere: any = {
       classId: cId,
       isAlumni: 0,
+      student: { active: true },
       sessionId: activeSession,
       ...(branchId ? { branchId } : {}),
     };
@@ -5113,6 +5122,7 @@ export async function getTeacherCbtAttempts(req: Request, res: Response): Promis
         ...(secId ? { sectionId: secId } : {}),
         ...(branchId ? { branchId } : {}),
         isAlumni: 0,
+        student: { active: true },
       },
       include: {
         student: {

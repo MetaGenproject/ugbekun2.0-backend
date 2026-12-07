@@ -114,6 +114,7 @@ export async function getMarksEntry(req: Request, res: Response): Promise<Respon
       classId: cId,
       branchId,
       isAlumni: 0,
+      student: { active: true },
       sessionId: activeSession,
     };
     if (secId) enrollWhere.sectionId = secId;
@@ -132,7 +133,7 @@ export async function getMarksEntry(req: Request, res: Response): Promise<Respon
     if (enrolls.length === 0) {
       // Fallback: look for latest session enrollments for this class
       const fallbackEnroll = await prisma.enroll.findFirst({
-        where: { classId: cId, branchId, isAlumni: 0, ...(secId ? { sectionId: secId } : {}) },
+        where: { classId: cId, branchId, isAlumni: 0, student: { active: true }, ...(secId ? { sectionId: secId } : {}) },
         orderBy: { sessionId: 'desc' },
         select: { sessionId: true },
       });
@@ -143,6 +144,7 @@ export async function getMarksEntry(req: Request, res: Response): Promise<Respon
             classId: cId,
             branchId,
             isAlumni: 0,
+            student: { active: true },
             sessionId: activeSession,
             ...(secId ? { sectionId: secId } : {}),
           },
@@ -375,6 +377,7 @@ export async function getSubjectComments(req: Request, res: Response): Promise<R
       classId: cId,
       branchId,
       isAlumni: 0,
+      student: { active: true },
       sessionId: activeSession,
     };
     if (sectionId) enrollWhere.sectionId = Number(sectionId);
@@ -942,6 +945,7 @@ export async function getReportCardStudents(req: Request, res: Response): Promis
         sessionId,
         branchId,
         isAlumni: 0,
+        student: { active: true },
       },
       include: {
         student: {
@@ -959,6 +963,7 @@ export async function getReportCardStudents(req: Request, res: Response): Promis
           sectionId: parsedSectionId,
           branchId,
           isAlumni: 0,
+          student: { active: true },
         },
         orderBy: { sessionId: 'desc' },
         select: { sessionId: true },
@@ -973,6 +978,7 @@ export async function getReportCardStudents(req: Request, res: Response): Promis
             sessionId,
             branchId,
             isAlumni: 0,
+            student: { active: true },
           },
           include: {
             student: {
@@ -991,6 +997,7 @@ export async function getReportCardStudents(req: Request, res: Response): Promis
           classId: parsedClassId,
           branchId,
           isAlumni: 0,
+          student: { active: true },
         },
         orderBy: { sessionId: 'desc' },
         select: { sessionId: true },
@@ -1004,6 +1011,7 @@ export async function getReportCardStudents(req: Request, res: Response): Promis
             sessionId,
             branchId,
             isAlumni: 0,
+            student: { active: true },
           },
           include: {
             student: {
@@ -1652,7 +1660,7 @@ async function compileAdminStudentReportCardPdf(params: {
       select: { id: true, examId: true, subjectId: true, mark: true, cbtMark: true, absent: true, studentId: true },
     }),
     prisma.enroll.findMany({
-      where: { classId: parsedClassId, sectionId: parsedSectionId, sessionId, branchId },
+      where: { classId: parsedClassId, sectionId: parsedSectionId, sessionId, branchId, isAlumni: 0, student: { active: true } },
       select: { studentId: true },
     }),
     prisma.studentCommentary.findFirst({
@@ -2053,7 +2061,7 @@ export async function exportBatchReportCardsPdf(req: Request, res: Response): Pr
     const formTeacherName = schoolBranding.classTeacherName || 'Form Teacher';
 
     let enrolls = await prisma.enroll.findMany({
-      where: { classId: parsedClassId, sectionId: parsedSectionId, sessionId, branchId },
+      where: { classId: parsedClassId, sectionId: parsedSectionId, sessionId, branchId, isAlumni: 0, student: { active: true } },
       include: {
         student: { select: { id: true, firstName: true, lastName: true, registerNo: true, photo: true, gender: true, birthday: true } },
       },
@@ -2062,14 +2070,14 @@ export async function exportBatchReportCardsPdf(req: Request, res: Response): Pr
 
     if (enrolls.length === 0) {
       const fallbackEnroll = await prisma.enroll.findFirst({
-        where: { classId: parsedClassId, sectionId: parsedSectionId, branchId },
+        where: { classId: parsedClassId, sectionId: parsedSectionId, branchId, isAlumni: 0, student: { active: true } },
         orderBy: { sessionId: 'desc' },
         select: { sessionId: true },
       });
       if (fallbackEnroll?.sessionId) {
         sessionId = fallbackEnroll.sessionId;
         enrolls = await prisma.enroll.findMany({
-          where: { classId: parsedClassId, sectionId: parsedSectionId, sessionId, branchId },
+          where: { classId: parsedClassId, sectionId: parsedSectionId, sessionId, branchId, isAlumni: 0, student: { active: true } },
           include: {
             student: { select: { id: true, firstName: true, lastName: true, registerNo: true, photo: true, gender: true, birthday: true } },
           },
@@ -2673,6 +2681,8 @@ export async function batchGenerateCommentary(req: Request, res: Response): Prom
         sectionId: Number(sectionId),
         branchId,
         sessionId,
+        isAlumni: 0,
+        student: { active: true },
       },
       include: {
         student: {
