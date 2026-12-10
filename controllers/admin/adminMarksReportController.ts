@@ -788,11 +788,21 @@ export async function getReportCardClasses(req: Request, res: Response): Promise
       prisma.classReportCardPublication.findMany({
         where: {
           sessionId,
-          isPublished: true,
           ...(branchId ? { OR: [{ branchId }, { branchId: null }] } : {}),
           ...(req.query.termId ? { termId: Number(req.query.termId) } : {}),
         },
-        select: { classId: true, sectionId: true },
+        orderBy: [{ publishedAt: 'desc' }, { updatedAt: 'desc' }, { id: 'desc' }],
+        select: {
+          classId: true,
+          sectionId: true,
+          termId: true,
+          isPublished: true,
+          releaseCa1: true,
+          releaseCa2: true,
+          releaseCombinedCa: true,
+          releaseExam: true,
+          releaseFull: true,
+        },
       }),
       branchId
         ? prisma.systemSetting.findUnique({
@@ -801,7 +811,23 @@ export async function getReportCardClasses(req: Request, res: Response): Promise
           })
         : Promise.resolve(null),
     ]);
-    const publishedClassIds = new Set(classPubs.map((p) => p.classId));
+    // Evaluate publication from the latest row per (classId, termId) so stale rows cannot shadow an unpublish
+    const latestPubByClassTerm = new Map<string, (typeof classPubs)[number]>();
+    for (const p of classPubs) {
+      const key = `${p.classId}:${p.termId ?? 1}`;
+      if (!latestPubByClassTerm.has(key)) {
+        latestPubByClassTerm.set(key, p);
+      }
+    }
+    const publishedClassIds = new Set<number>();
+    for (const p of latestPubByClassTerm.values()) {
+      const activelyPublished = Boolean(
+        p.isPublished && (p.releaseCa1 || p.releaseCa2 || p.releaseCombinedCa || p.releaseExam || p.releaseFull)
+      );
+      if (activelyPublished) {
+        publishedClassIds.add(p.classId);
+      }
+    }
     const sigConfig = parseTeacherSignatureConfig(branchSettings?.defaultTeacherSignatureUrl);
 
     const formatted = classes.map((c) => {
@@ -1326,7 +1352,7 @@ export async function getReportCardStudents(req: Request, res: Response): Promis
         ...(parsedSectionId ? { OR: [{ sectionId: parsedSectionId }, { sectionId: null }] } : {}),
         ...(branchId ? { OR: [{ branchId }, { branchId: null }] } : {}),
       },
-      orderBy: { id: 'desc' },
+      orderBy: [{ publishedAt: 'desc' }, { updatedAt: 'desc' }, { id: 'desc' }],
     });
     const isPublished = classPub
       ? Boolean(
@@ -2849,21 +2875,22 @@ export async function getReportCardPublishStatus(req: Request, res: Response): P
     if (classId) {
       const parsedClassId = Number(classId);
       const parsedSectionId = sectionId ? Number(sectionId) : null;
-      const classPub = await prisma.classReportCardPublication.findFirst({
-        where: {
-          classId: parsedClassId,
-          sessionId,
-          ...(parsedSectionId ? { OR: [{ sectionId: parsedSectionId }, { sectionId: null }] } : {}),
-          ...(branchId ? { OR: [{ branchId }, { branchId: null }] } : {}),
-          ...(parsedTermId ? { termId: parsedTermId } : {}),
-        },
-        orderBy: { id: 'desc' },
-      });
-
-      const cls = await prisma.class.findUnique({
-        where: { id: parsedClassId },
-        select: { name: true },
-      });
+      const [classPub, cls] = await Promise.all([
+        prisma.classReportCardPublication.findFirst({
+          where: {
+            classId: parsedClassId,
+            sessionId,
+            ...(parsedSectionId ? { OR: [{ sectionId: parsedSectionId }, { sectionId: null }] } : {}),
+            ...(branchId ? { OR: [{ branchId }, { branchId: null }] } : {}),
+            ...(parsedTermId ? { termId: parsedTermId } : {}),
+          },
+          orderBy: [{ publishedAt: 'desc' }, { updatedAt: 'desc' }, { id: 'desc' }],
+        }),
+        prisma.class.findUnique({
+          where: { id: parsedClassId },
+          select: { name: true },
+        }),
+      ]);
 
       const isPublished = Boolean(
         classPub &&
@@ -2899,15 +2926,36 @@ export async function getReportCardPublishStatus(req: Request, res: Response): P
       prisma.classReportCardPublication.findMany({
         where: {
           sessionId,
-          isPublished: true,
           ...(branchId ? { OR: [{ branchId }, { branchId: null }] } : {}),
           ...(parsedTermId ? { termId: parsedTermId } : {}),
         },
-        select: { classId: true, releaseCa1: true, releaseCa2: true, releaseExam: true, releaseFull: true },
+        orderBy: [{ publishedAt: 'desc' }, { updatedAt: 'desc' }, { id: 'desc' }],
+        select: {
+          classId: true,
+          termId: true,
+          isPublished: true,
+          releaseCa1: true,
+          releaseCa2: true,
+          releaseCombinedCa: true,
+          releaseExam: true,
+          releaseFull: true,
+        },
       }),
     ]);
 
-    const publishedClassSet = new Set(publishedPubs.map((p) => p.classId));
+    const latestByClassTerm = new Map<string, (typeof publishedPubs)[number]>();
+    for (const p of publishedPubs) {
+      const key = `${p.classId}:${p.termId ?? 1}`;
+      if (!latestByClassTerm.has(key)) {
+        latestByClassTerm.set(key, p);
+      }
+    }
+    const publishedClassSet = new Set<number>();
+    for (const p of latestByClassTerm.values()) {
+      if (p.isPublished && (p.releaseCa1 || p.releaseCa2 || p.releaseCombinedCa || p.releaseExam || p.releaseFull)) {
+        publishedClassSet.add(p.classId);
+      }
+    }
     const publishedClassesCount = allClasses.filter((c) => publishedClassSet.has(c.id)).length;
     const isSessionFullyPublished = allClasses.length > 0 && publishedClassesCount === allClasses.length;
 
@@ -2994,70 +3042,86 @@ export async function togglePublishReportCards(req: Request, res: Response): Pro
         where: { ...(branchId ? { branchId } : {}) },
         select: { id: true },
       });
+      const allClassIds = allClasses.map((c) => c.id);
+      const now = new Date();
 
-      for (const cls of allClasses) {
-        const existing = await prisma.classReportCardPublication.findFirst({
+      if (allClassIds.length > 0) {
+        const existingPubs = await prisma.classReportCardPublication.findMany({
           where: {
-            classId: cls.id,
+            classId: { in: allClassIds },
             sessionId,
-            ...(branchId ? { branchId } : {}),
             termId: parsedTermId,
+            ...(branchId ? { OR: [{ branchId }, { branchId: null }] } : {}),
           },
+          select: { id: true, classId: true },
         });
 
-        if (existing) {
-          await prisma.classReportCardPublication.update({
-            where: { id: existing.id },
-            data: {
-              isPublished: finalIsPublished,
-              releaseCa1: finalCa1,
-              releaseCa2: finalCa2,
-              releaseCombinedCa: finalCombinedCa,
-              releaseExam: finalExam,
-              releaseFull: finalFull,
-              termId: parsedTermId,
-              publishedBy: adminUserId || null,
-              publishedAt: new Date(),
-            },
-          });
-        } else {
-          await prisma.classReportCardPublication.create({
-            data: {
-              classId: cls.id,
-              sessionId,
-              branchId: branchId || null,
-              termId: parsedTermId,
-              isPublished: finalIsPublished,
-              releaseCa1: finalCa1,
-              releaseCa2: finalCa2,
-              releaseCombinedCa: finalCombinedCa,
-              releaseExam: finalExam,
-              releaseFull: finalFull,
-              publishedBy: adminUserId || null,
-              publishedAt: new Date(),
-            },
-          });
+        const existingClassIds = new Set(existingPubs.map((p) => p.classId));
+        const missingClassIds = allClassIds.filter((cid) => !existingClassIds.has(cid));
+
+        const batchOps: Promise<unknown>[] = [];
+        if (existingPubs.length > 0) {
+          batchOps.push(
+            prisma.classReportCardPublication.updateMany({
+              where: { id: { in: existingPubs.map((p) => p.id) } },
+              data: {
+                ...(branchId ? { branchId } : {}),
+                isPublished: finalIsPublished,
+                releaseCa1: finalCa1,
+                releaseCa2: finalCa2,
+                releaseCombinedCa: finalCombinedCa,
+                releaseExam: finalExam,
+                releaseFull: finalFull,
+                termId: parsedTermId,
+                publishedBy: adminUserId || null,
+                publishedAt: now,
+              },
+            })
+          );
         }
+
+        if (missingClassIds.length > 0) {
+          batchOps.push(
+            prisma.classReportCardPublication.createMany({
+              data: missingClassIds.map((cid) => ({
+                classId: cid,
+                sessionId,
+                branchId: branchId || null,
+                termId: parsedTermId,
+                isPublished: finalIsPublished,
+                releaseCa1: finalCa1,
+                releaseCa2: finalCa2,
+                releaseCombinedCa: finalCombinedCa,
+                releaseExam: finalExam,
+                releaseFull: finalFull,
+                publishedBy: adminUserId || null,
+                publishedAt: now,
+              })),
+            })
+          );
+        }
+
+        await Promise.all(batchOps);
       }
 
-      // Also sync exam table publishResult for global compatibility
-      await prisma.exam.updateMany({
-        where: {
-          sessionId,
-          ...(branchId ? { OR: [{ branchId }, { branchId: null }] } : {}),
-        },
-        data: {
-          publishResult: finalIsPublished ? 1 : 0,
-        },
-      });
-
-      // Synchronize school-wide auto-publish setting when applying to all classes
-      if (branchId) {
-        await prisma.systemSetting.updateMany({
-          where: { branchId },
-          data: { autoPublishReportCards: finalIsPublished ? finalFull : false },
-        });
-      }
+      // Sync exam table publishResult and school-wide auto-publish setting in parallel
+      await Promise.all([
+        prisma.exam.updateMany({
+          where: {
+            sessionId,
+            ...(branchId ? { OR: [{ branchId }, { branchId: null }] } : {}),
+          },
+          data: {
+            publishResult: finalIsPublished ? 1 : 0,
+          },
+        }),
+        branchId
+          ? prisma.systemSetting.updateMany({
+              where: { branchId },
+              data: { autoPublishReportCards: finalIsPublished ? finalFull : false },
+            })
+          : Promise.resolve(),
+      ]);
 
       const stagesText = finalFull
         ? 'Full Terminal Report'
@@ -3087,56 +3151,73 @@ export async function togglePublishReportCards(req: Request, res: Response): Pro
 
     const parsedClassId = Number(classId);
     const parsedSectionId = sectionId ? Number(sectionId) : null;
+    const now = new Date();
 
-    const existing = await prisma.classReportCardPublication.findFirst({
-      where: {
-        classId: parsedClassId,
-        sessionId,
-        ...(parsedSectionId ? { sectionId: parsedSectionId } : {}),
-        ...(branchId ? { branchId } : {}),
-        termId: parsedTermId,
-      },
-    });
-
-    if (existing) {
-      await prisma.classReportCardPublication.update({
-        where: { id: existing.id },
-        data: {
-          isPublished: finalIsPublished,
-          releaseCa1: finalCa1,
-          releaseCa2: finalCa2,
-          releaseCombinedCa: finalCombinedCa,
-          releaseExam: finalExam,
-          releaseFull: finalFull,
-          termId: parsedTermId,
-          publishedBy: adminUserId || null,
-          publishedAt: new Date(),
-        },
-      });
-    } else {
-      await prisma.classReportCardPublication.create({
-        data: {
+    const [existingRows, cls] = await Promise.all([
+      prisma.classReportCardPublication.findMany({
+        where: {
           classId: parsedClassId,
-          sectionId: parsedSectionId,
           sessionId,
-          branchId: branchId || null,
           termId: parsedTermId,
-          isPublished: finalIsPublished,
-          releaseCa1: finalCa1,
-          releaseCa2: finalCa2,
-          releaseCombinedCa: finalCombinedCa,
-          releaseExam: finalExam,
-          releaseFull: finalFull,
-          publishedBy: adminUserId || null,
-          publishedAt: new Date(),
+          ...(branchId ? { OR: [{ branchId }, { branchId: null }] } : {}),
         },
-      });
+        select: { id: true, sectionId: true },
+      }),
+      prisma.class.findUnique({
+        where: { id: parsedClassId },
+        select: { name: true },
+      }),
+    ]);
+
+    const writeOps: Promise<unknown>[] = [];
+    // Update ALL existing rows for this (class, session, term, branch) so legacy null/section rows never stay out of sync
+    if (existingRows.length > 0) {
+      writeOps.push(
+        prisma.classReportCardPublication.updateMany({
+          where: { id: { in: existingRows.map((r) => r.id) } },
+          data: {
+            ...(branchId ? { branchId } : {}),
+            isPublished: finalIsPublished,
+            releaseCa1: finalCa1,
+            releaseCa2: finalCa2,
+            releaseCombinedCa: finalCombinedCa,
+            releaseExam: finalExam,
+            releaseFull: finalFull,
+            termId: parsedTermId,
+            publishedBy: adminUserId || null,
+            publishedAt: now,
+          },
+        })
+      );
     }
 
-    const cls = await prisma.class.findUnique({
-      where: { id: parsedClassId },
-      select: { name: true },
-    });
+    const hasExactSectionRow = parsedSectionId
+      ? existingRows.some((r) => r.sectionId === parsedSectionId)
+      : existingRows.length > 0;
+
+    if (!hasExactSectionRow) {
+      writeOps.push(
+        prisma.classReportCardPublication.create({
+          data: {
+            classId: parsedClassId,
+            sectionId: parsedSectionId,
+            sessionId,
+            branchId: branchId || null,
+            termId: parsedTermId,
+            isPublished: finalIsPublished,
+            releaseCa1: finalCa1,
+            releaseCa2: finalCa2,
+            releaseCombinedCa: finalCombinedCa,
+            releaseExam: finalExam,
+            releaseFull: finalFull,
+            publishedBy: adminUserId || null,
+            publishedAt: now,
+          },
+        })
+      );
+    }
+
+    await Promise.all(writeOps);
 
     const stagesText = finalFull
       ? 'Full Terminal Report'

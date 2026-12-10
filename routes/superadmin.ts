@@ -16,6 +16,8 @@ router.get('/branches/export.csv', superadminController.exportBranchesCsv);
 router.get('/branches/export.pdf', superadminController.exportBranchesPdf);
 router.get('/branches/:id', superadminController.getBranchById);
 router.put('/branches/:id', superadminController.updateBranch);
+router.patch('/branches/:id/status', superadminController.toggleBranchStatus);
+router.post('/branches/:id/toggle-status', superadminController.toggleBranchStatus);
 router.delete('/branches/:id', superadminController.deleteBranch);
 router.post('/branches', superadminController.createBranch);
 

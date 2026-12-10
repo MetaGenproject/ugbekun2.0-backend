@@ -8,6 +8,7 @@ import { BRANCH_SELECT, branchesToCsv, buildBranchesPdf } from '../../lib/branch
 import { deleteBranchCascade } from '../../lib/branchDelete';
 import { addMonths } from '../../lib/plans';
 import { ensurePlansSeeded } from './subscriptionController';
+import { invalidateBranchActiveCache, invalidateStudentContextCache } from '../../middleware/auth';
 
 export function generateTempPassword(): string {
   const bytes = crypto.randomBytes(12).toString('base64url');
@@ -260,6 +261,11 @@ export async function updateBranch(req: Request, res: Response): Promise<Respons
     const statsMap = await getBranchStatsMap(prisma, [updated]);
     const stats = statsMap.get(updated.id) || { students: 0, parents: 0, teachers: 0, staff: 0 };
 
+    if (active !== undefined) {
+      invalidateBranchActiveCache(branchId);
+      invalidateStudentContextCache();
+    }
+
     return res.json({
       success: true,
       message: 'Branch updated successfully.',
@@ -270,6 +276,55 @@ export async function updateBranch(req: Request, res: Response): Promise<Respons
     return res.status(500).json({
       success: false,
       message: error?.message || 'Failed to update branch.',
+    });
+  }
+}
+
+/**
+ * PATCH /api/superadmin/branches/:id/status
+ * POST  /api/superadmin/branches/:id/toggle-status
+ * Activates or deactivates a tenant school branch cleanly for subscription enforcement.
+ */
+export async function toggleBranchStatus(req: Request, res: Response): Promise<Response | void> {
+  const branchId = parseBranchId(req, res);
+  if (!branchId) return;
+
+  try {
+    const existing = await prisma.branch.findUnique({
+      where: { id: branchId },
+      select: { id: true, name: true, active: true },
+    });
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Branch not found.' });
+    }
+
+    const hasExplicitActive = typeof req.body?.active === 'boolean';
+    const nextActive = hasExplicitActive ? Boolean(req.body.active) : !existing.active;
+
+    const updated = await prisma.branch.update({
+      where: { id: branchId },
+      data: { active: nextActive },
+      select: BRANCH_SELECT,
+    });
+
+    invalidateBranchActiveCache(branchId);
+    invalidateStudentContextCache();
+
+    const statsMap = await getBranchStatsMap(prisma, [updated]);
+    const stats = statsMap.get(updated.id) || { students: 0, parents: 0, teachers: 0, staff: 0 };
+
+    return res.json({
+      success: true,
+      message: nextActive
+        ? `Branch "${updated.name}" activated. School logins are now enabled.`
+        : `Branch "${updated.name}" deactivated. All school logins are now blocked.`,
+      data: { ...updated, ...stats },
+    });
+  } catch (error: any) {
+    console.error('[SUPERADMIN] Branch status toggle error:', error);
+    return res.status(500).json({
+      success: false,
+      message: error?.message || 'Failed to update branch activation status.',
     });
   }
 }

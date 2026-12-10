@@ -6,6 +6,40 @@ import { getAccessToken } from '../lib/authCookie';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'ugbekun_dev_secret_change_in_prod';
 
+const branchActiveCache = new Map<number, { active: boolean; cachedAt: number }>();
+const BRANCH_ACTIVE_TTL = 15 * 1000;
+
+export function invalidateBranchActiveCache(branchId?: number): void {
+  if (branchId) {
+    branchActiveCache.delete(Number(branchId));
+  } else {
+    branchActiveCache.clear();
+  }
+}
+
+export async function isBranchActive(branchId?: number | null): Promise<boolean> {
+  if (!branchId) return true;
+  const id = Number(branchId);
+  if (!Number.isInteger(id) || id <= 0) return true;
+
+  const now = Date.now();
+  const cached = branchActiveCache.get(id);
+  if (cached && now - cached.cachedAt < BRANCH_ACTIVE_TTL) {
+    return cached.active;
+  }
+
+  const branch = await prisma.branch.findUnique({
+    where: { id },
+    select: { active: true },
+  });
+  const active = branch ? Boolean(branch.active) : true;
+  branchActiveCache.set(id, { active, cachedAt: now });
+  return active;
+}
+
+const DEACTIVATED_SCHOOL_MESSAGE =
+  'This school portal has been deactivated. Please contact your school administration or Ugbekun support regarding your subscription.';
+
 export function getBearerToken(req: Request): string | null {
   return getAccessToken(req);
 }
@@ -60,7 +94,6 @@ export async function resolveBranchForAdmin(decoded: any): Promise<number | null
 
   if (decoded.username) {
     const branches = await prisma.branch.findMany({
-      where: { active: true },
       select: { id: true, name: true, code: true },
     });
 
@@ -83,7 +116,7 @@ export async function resolveBranchForAdmin(decoded: any): Promise<number | null
 /**
  * Validates any valid JWT and attaches user context to req.
  */
-export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const token = getBearerToken(req);
   if (!token) {
     res.status(401).json({ success: false, message: 'No token provided.' });
@@ -92,6 +125,13 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
 
   try {
     const decoded: any = jwt.verify(token, JWT_SECRET);
+    if (decoded.role !== 1 && decoded.branchId) {
+      const branchIsActive = await isBranchActive(Number(decoded.branchId));
+      if (!branchIsActive) {
+        res.status(403).json({ success: false, code: 'SCHOOL_DEACTIVATED', message: DEACTIVATED_SCHOOL_MESSAGE });
+        return;
+      }
+    }
     req.user = decoded;
     req.userId = decoded.sub || decoded.id;
     req.userRole = decoded.role;
@@ -141,6 +181,11 @@ export async function requireBranchAdmin(req: Request, res: Response, next: Next
         return;
       }
 
+      if (decoded.role !== 1 && !(await isBranchActive(branchId))) {
+        res.status(403).json({ success: false, code: 'SCHOOL_DEACTIVATED', message: DEACTIVATED_SCHOOL_MESSAGE });
+        return;
+      }
+
       req.user = decoded;
       req.userId = decoded.sub || decoded.id;
       req.adminId = decoded.sub || decoded.id;
@@ -172,6 +217,11 @@ export async function requireBranchAdmin(req: Request, res: Response, next: Next
       let branchId = teacherRecord?.branchId || (decoded.branchId ? Number(decoded.branchId) : null);
       if (!branchId) {
         branchId = await resolveBranchForAdmin(decoded);
+      }
+
+      if (branchId && !(await isBranchActive(branchId))) {
+        res.status(403).json({ success: false, code: 'SCHOOL_DEACTIVATED', message: DEACTIVATED_SCHOOL_MESSAGE });
+        return;
       }
 
       req.user = decoded;
@@ -291,6 +341,10 @@ export async function requireTeacher(req: Request, res: Response, next: NextFunc
 
       req.teacherId = teacherRecord ? teacherRecord.id : req.userId;
       req.branchId = teacherRecord?.branchId || (decoded.branchId ? Number(decoded.branchId) : (decoded.legacyUserId ? Number(decoded.legacyUserId) : null));
+      if (req.branchId && !(await isBranchActive(req.branchId))) {
+        res.status(403).json({ success: false, code: 'SCHOOL_DEACTIVATED', message: DEACTIVATED_SCHOOL_MESSAGE });
+        return;
+      }
       next();
       return;
     }
@@ -370,6 +424,10 @@ export async function requireStudent(req: Request, res: Response, next: NextFunc
     const cached = studentContextCache.get(userIdNum);
 
     if (cached && (now - cached.cachedAt) < STUDENT_CONTEXT_TTL) {
+      if (cached.branchId && !(await isBranchActive(cached.branchId))) {
+        res.status(403).json({ success: false, code: 'SCHOOL_DEACTIVATED', message: DEACTIVATED_SCHOOL_MESSAGE });
+        return;
+      }
       req.studentId = cached.studentId;
       req.branchId = cached.branchId;
       req.classId = cached.classId;
@@ -449,6 +507,10 @@ export async function requireStudent(req: Request, res: Response, next: NextFunc
 
     const studentId = studentRecord ? studentRecord.id : req.userId;
     const branchId = studentRecord?.branchId || (decoded.branchId ? Number(decoded.branchId) : (decoded.legacyUserId ? Number(decoded.legacyUserId) : null));
+    if (branchId && !(await isBranchActive(branchId))) {
+      res.status(403).json({ success: false, code: 'SCHOOL_DEACTIVATED', message: DEACTIVATED_SCHOOL_MESSAGE });
+      return;
+    }
     const classId = latestEnroll?.classId || null;
     const sectionId = latestEnroll?.sectionId || null;
     const sessionId = activeSessionId;
@@ -519,6 +581,10 @@ export async function requireParent(req: Request, res: Response, next: NextFunct
 
     req.parentId = parentRecord ? parentRecord.id : req.userId;
     req.branchId = parentRecord?.branchId || (decoded.branchId ? Number(decoded.branchId) : (decoded.legacyUserId ? Number(decoded.legacyUserId) : null));
+    if (req.branchId && !(await isBranchActive(req.branchId))) {
+      res.status(403).json({ success: false, code: 'SCHOOL_DEACTIVATED', message: DEACTIVATED_SCHOOL_MESSAGE });
+      return;
+    }
     next();
   } catch {
     res.status(401).json({ success: false, message: 'Token is invalid or expired.' });

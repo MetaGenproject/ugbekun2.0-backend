@@ -3,6 +3,7 @@ import prisma from '../../lib/prisma';
 import { DEFAULT_PLANS, addMonths } from '../../lib/plans';
 import { sendGracePeriodExtensionEmail } from '../../lib/emailService';
 import { parseBranchId } from './branchController';
+import { invalidateBranchActiveCache, invalidateStudentContextCache } from '../../middleware/auth';
 
 export async function ensurePlansSeeded() {
   for (const plan of DEFAULT_PLANS) {
@@ -91,6 +92,8 @@ export async function renewSubscription(req: Request, res: Response): Promise<Re
       where: { id: branchId },
       data: { active: true },
     });
+    invalidateBranchActiveCache(branchId);
+    invalidateStudentContextCache();
 
     return res.json({ success: true, message: 'Subscription renewed successfully.', data: subscription });
   } catch (error: any) {
@@ -134,6 +137,8 @@ export async function extendSubscription(req: Request, res: Response): Promise<R
       where: { id: branchId },
       data: { active: true },
     });
+    invalidateBranchActiveCache(branchId);
+    invalidateStudentContextCache();
 
     if (branch.email) {
       sendGracePeriodExtensionEmail({

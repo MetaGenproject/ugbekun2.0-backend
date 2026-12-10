@@ -24,16 +24,22 @@ export const ROLE_NAMES: Record<number, string> = {
 // In-memory store for password reset tokens: key: identifier -> { code, expiresAt, userId }
 const resetTokens = new Map<string, { code: string; expiresAt: number; userId: number; username: string }>();
 
+const BRANCH_AUTH_SELECT = { id: true, name: true, code: true, logo: true, active: true };
+
 async function resolveUserBranch(user: { id: number; role: number; username: string; legacyUserId: number | null }) {
   let branchInfo: any = null;
   const roleId = user.role;
 
   try {
+    if (roleId === 1) {
+      return null;
+    }
+
     if (roleId === 2 || roleId === 9) {
       if (user.legacyUserId) {
         const branch = await prisma.branch.findUnique({
           where: { id: user.legacyUserId },
-          select: { id: true, name: true, code: true, logo: true },
+          select: BRANCH_AUTH_SELECT,
         });
         if (branch) branchInfo = branch;
       }
@@ -51,15 +57,15 @@ async function resolveUserBranch(user: { id: number; role: number; username: str
         if (teacherRecord?.branchId) {
           const branch = await prisma.branch.findUnique({
             where: { id: teacherRecord.branchId },
-            select: { id: true, name: true, code: true, logo: true },
+            select: BRANCH_AUTH_SELECT,
           });
           if (branch) branchInfo = branch;
         }
       }
       if (!branchInfo) {
+        // Search all branches (including deactivated) so deactivated school admins match their own branch instead of falling back
         const branches = await prisma.branch.findMany({
-          where: { active: true },
-          select: { id: true, name: true, code: true, logo: true },
+          select: BRANCH_AUTH_SELECT,
         });
         const matched = branches.find((b: any) => staffMatchesBranch(user.username, b));
         if (matched) branchInfo = matched;
@@ -68,36 +74,72 @@ async function resolveUserBranch(user: { id: number; role: number; username: str
         branchInfo = await prisma.branch.findFirst({
           where: { active: true },
           orderBy: { id: 'asc' },
-          select: { id: true, name: true, code: true, logo: true },
+          select: BRANCH_AUTH_SELECT,
         });
       }
     } else if (roleId === 7) {
-      const student = await prisma.student.findUnique({
+      let student = await prisma.student.findUnique({
         where: { userId: user.id },
-        include: { branch: { select: { id: true, name: true, code: true } } },
+        include: { branch: { select: { id: true, name: true, code: true, active: true } } },
       });
+      if (!student && user.legacyUserId) {
+        student = await prisma.student.findFirst({
+          where: { id: user.legacyUserId, OR: [{ userId: null }, { userId: user.id }] },
+          include: { branch: { select: { id: true, name: true, code: true, active: true } } },
+        });
+      }
+      if (!student) {
+        student = await prisma.student.findFirst({
+          where: { id: user.id, userId: null },
+          include: { branch: { select: { id: true, name: true, code: true, active: true } } },
+        });
+      }
       if (student?.branch) branchInfo = student.branch;
     } else if (roleId === 6) {
-      const parent = await prisma.parent.findUnique({
+      let parent = await prisma.parent.findUnique({
         where: { userId: user.id },
-        include: { branch: { select: { id: true, name: true, code: true } } },
+        include: { branch: { select: { id: true, name: true, code: true, active: true } } },
       });
+      if (!parent && user.legacyUserId) {
+        parent = await prisma.parent.findFirst({
+          where: { id: user.legacyUserId, OR: [{ userId: null }, { userId: user.id }] },
+          include: { branch: { select: { id: true, name: true, code: true, active: true } } },
+        });
+      }
+      if (!parent) {
+        parent = await prisma.parent.findFirst({
+          where: { id: user.id, userId: null },
+          include: { branch: { select: { id: true, name: true, code: true, active: true } } },
+        });
+      }
       if (parent?.branch) branchInfo = parent.branch;
     } else if (roleId === 3) {
-      const teacher = await prisma.teacher.findUnique({
+      let teacher = await prisma.teacher.findUnique({
         where: { userId: user.id },
-        include: { branch: { select: { id: true, name: true, code: true, logo: true } } },
+        include: { branch: { select: BRANCH_AUTH_SELECT } },
       });
+      if (!teacher && user.legacyUserId) {
+        teacher = await prisma.teacher.findFirst({
+          where: { id: user.legacyUserId, OR: [{ userId: null }, { userId: user.id }] },
+          include: { branch: { select: BRANCH_AUTH_SELECT } },
+        });
+      }
+      if (!teacher) {
+        teacher = await prisma.teacher.findFirst({
+          where: { id: user.id, userId: null },
+          include: { branch: { select: BRANCH_AUTH_SELECT } },
+        });
+      }
       if (teacher?.branch) branchInfo = teacher.branch;
     } else {
       const [payrollStaff, teacherRecord] = await Promise.all([
         prisma.payrollComponent.findFirst({
           where: { staffId: user.id },
-          include: { branch: { select: { id: true, name: true, code: true, logo: true } } },
+          include: { branch: { select: BRANCH_AUTH_SELECT } },
         }).catch(() => null),
         prisma.teacher.findFirst({
           where: { userId: user.id },
-          include: { branch: { select: { id: true, name: true, code: true, logo: true } } },
+          include: { branch: { select: BRANCH_AUTH_SELECT } },
         }).catch(() => null),
       ]);
       if (payrollStaff?.branch) branchInfo = payrollStaff.branch;
@@ -105,8 +147,15 @@ async function resolveUserBranch(user: { id: number; role: number; username: str
       else if (user.legacyUserId) {
         branchInfo = await prisma.branch.findUnique({
           where: { id: user.legacyUserId },
-          select: { id: true, name: true, code: true, logo: true },
+          select: BRANCH_AUTH_SELECT,
         }).catch(() => null);
+      }
+      if (!branchInfo) {
+        const branches = await prisma.branch.findMany({
+          select: BRANCH_AUTH_SELECT,
+        }).catch(() => []);
+        const matched = branches.find((b: any) => staffMatchesBranch(user.username, b));
+        if (matched) branchInfo = matched;
       }
     }
   } catch (branchError) {
@@ -114,6 +163,12 @@ async function resolveUserBranch(user: { id: number; role: number; username: str
   }
 
   return branchInfo;
+}
+
+function buildDeactivatedBranchMessage(branchName?: string | null): string {
+  return branchName
+    ? `Access suspended: "${branchName}" has been deactivated. Please contact your school administration or Ugbekun support regarding your subscription.`
+    : 'Access suspended: This school branch has been deactivated. Please contact your school administration or Ugbekun support regarding your subscription.';
 }
 
 function publicAuthUser(user: { id: number; username: string; role: number; legacyUserId: number | null; lastLogin?: Date | null }, branchInfo: any) {
@@ -200,13 +255,21 @@ export async function login(req: Request, res: Response): Promise<Response | voi
       });
     }
 
+    const branchInfo = await resolveUserBranch(user);
+
+    if (user.role !== 1 && branchInfo && branchInfo.active === false) {
+      return res.status(403).json({
+        success: false,
+        code: 'SCHOOL_DEACTIVATED',
+        message: buildDeactivatedBranchMessage(branchInfo.name),
+      });
+    }
+
     // Update last login timestamp asynchronously
     prisma.user.update({
       where: { id: user.id },
       data: { lastLogin: new Date() },
     }).catch((err) => console.error('[AUTH] Failed to update lastLogin:', err));
-
-    const branchInfo = await resolveUserBranch(user);
 
     const secret = process.env.JWT_SECRET || 'ugbekun_dev_secret_change_in_prod';
     const expiresIn = process.env.JWT_EXPIRES_IN || '8h';
@@ -366,6 +429,15 @@ export async function getMe(req: Request, res: Response): Promise<Response | voi
     }
 
     const branchInfo = await resolveUserBranch(user);
+    if (user.role !== 1 && branchInfo && branchInfo.active === false) {
+      clearAuthCookie(res);
+      return res.status(401).json({
+        success: false,
+        code: 'SCHOOL_DEACTIVATED',
+        message: buildDeactivatedBranchMessage(branchInfo.name),
+      });
+    }
+
     return res.status(200).json({
       success: true,
       user: publicAuthUser(user, branchInfo),
@@ -423,6 +495,15 @@ export async function refreshToken(req: Request, res: Response): Promise<Respons
     }
 
     const branchInfo = await resolveUserBranch(user);
+    if (user.role !== 1 && branchInfo && branchInfo.active === false) {
+      clearAuthCookie(res);
+      return res.status(401).json({
+        success: false,
+        code: 'SCHOOL_DEACTIVATED',
+        message: buildDeactivatedBranchMessage(branchInfo.name),
+      });
+    }
+
     const expiresIn = process.env.JWT_EXPIRES_IN || '8h';
 
     const payload = {

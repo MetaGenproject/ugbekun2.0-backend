@@ -1610,14 +1610,11 @@ function evaluatePublicationRowsForScope<
   );
 
   const termRows = termId ? scopedRows.filter((r) => r.termId === termId) : scopedRows;
-  let selectedPub: T | null =
-    (sectionId ? termRows.find((r) => r.sectionId === sectionId && isPublicationRowActivelyPublished(r)) : undefined) ||
-    termRows.find((r) => isPublicationRowActivelyPublished(r)) ||
+  // termRows is ordered newest-first; prefer exact section match (if any) or newest class-wide row
+  const selectedPub: T | null =
+    (sectionId ? termRows.find((r) => r.sectionId === sectionId) : undefined) ||
+    termRows[0] ||
     null;
-
-  if (!selectedPub && termRows.length > 0) {
-    selectedPub = termRows[0];
-  }
 
   // If explicit publications exist for this class/session in other terms, do NOT auto-publish unrelated terms
   const hasExplicitPub = Boolean(selectedPub) || scopedRows.length > 0;
@@ -1738,7 +1735,7 @@ export async function fetchStudentReportOptions(
             sessionId: { in: sessionIdsArr },
             ...(branchId ? { OR: [{ branchId }, { branchId: null }] } : {}),
           },
-          orderBy: [{ publishedAt: 'desc' }, { id: 'desc' }],
+          orderBy: [{ publishedAt: 'desc' }, { updatedAt: 'desc' }, { id: 'desc' }],
         })
       : Promise.resolve([]),
   ]);
@@ -1919,7 +1916,7 @@ export async function resolveClassPublicationForStudent(
       ...sectionFilter,
       ...branchFilter,
     },
-    orderBy: [{ publishedAt: 'desc' }, { id: 'desc' }],
+    orderBy: [{ publishedAt: 'desc' }, { updatedAt: 'desc' }, { id: 'desc' }],
   });
 
   return evaluatePublicationRowsForScope(rows, {
