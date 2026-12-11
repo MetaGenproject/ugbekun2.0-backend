@@ -416,6 +416,7 @@ export async function getGrades(req: Request, res: Response): Promise<Response |
         ...(targetSectionId ? { sectionId: targetSectionId } : {}),
         ...(activeSessionId ? { sessionId: activeSessionId } : {}),
         subjectId: { in: subjectIds },
+        student: { active: true },
       },
       include: {
         exam: { select: { name: true, termId: true } },
@@ -886,6 +887,7 @@ export async function exportGradesPdf(req: Request, res: Response): Promise<Resp
         ...(targetSectionId ? { sectionId: targetSectionId } : {}),
         ...(activeSessionId ? { sessionId: activeSessionId } : {}),
         subjectId: { in: subjectIds },
+        student: { active: true },
       },
       include: {
         exam: { select: { name: true, termId: true } },

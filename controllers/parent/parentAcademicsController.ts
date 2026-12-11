@@ -589,6 +589,7 @@ export async function getChildGrades(req: Request, res: Response): Promise<Respo
         ...(targetSectionId ? { sectionId: targetSectionId } : {}),
         ...(activeSessionId ? { sessionId: activeSessionId } : {}),
         subjectId: { in: subjectIds },
+        student: { active: true },
       },
       include: {
         exam: { select: { name: true, termId: true } },
@@ -1192,6 +1193,7 @@ export async function exportChildReportPdf(req: Request, res: Response): Promise
         ...(targetSectionId ? { sectionId: targetSectionId } : {}),
         ...(activeSessionId ? { sessionId: activeSessionId } : {}),
         subjectId: { in: subjectIds },
+        student: { active: true },
       },
       include: {
         exam: { select: { name: true, termId: true } },

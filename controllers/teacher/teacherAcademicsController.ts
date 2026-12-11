@@ -22,6 +22,7 @@ import {
   resolveEffectiveMatrixStageForMarks,
   mapStudentMarkToMatrix,
   buildResolvedMatrixFromDbRecord,
+  consolidateMarksByStudentAndSubject,
 } from '../../lib/markParser';
 import { resolveGradingScale, calculateGradeFromRanges } from '../../lib/gradingService';
 import { getRatingLabel } from '../admin/adminMarksReportController';
@@ -1610,6 +1611,8 @@ export async function exportReportCardPdf(req: Request, res: Response): Promise<
       });
     }
 
+    const consolidatedStudentMarks = consolidateMarksByStudentAndSubject(studentMarks, dbMatrix);
+
     // Determine effective stage from query or selected exam category in DB
     let effectiveStage = reqStage ? String(reqStage).toUpperCase() : 'FULL';
     if (!reqStage && studentMarks[0]?.exam) {
@@ -1623,8 +1626,37 @@ export async function exportReportCardPdf(req: Request, res: Response): Promise<
     const { activeStage, activeColumns, activeMaxMarks, isCaOnlyStage } = resolveEffectiveMatrixStageForMarks(
       dbMatrix,
       effectiveStage,
-      studentMarks
+      consolidatedStudentMarks
     );
+
+    const subjectIds = Array.from(new Set(consolidatedStudentMarks.map((m) => m.subjectId)));
+    const rawClassMarks = subjectIds.length > 0
+      ? await prisma.mark.findMany({
+          where: {
+            classId: enroll.classId,
+            ...(enroll.sectionId ? { sectionId: enroll.sectionId } : {}),
+            sessionId,
+            ...(req.branchId ? { branchId: req.branchId } : {}),
+            subjectId: { in: subjectIds },
+            ...(numericExamId ? { examId: numericExamId } : {}),
+            student: { active: true },
+          },
+          include: {
+            exam: { select: { id: true, name: true, termId: true } },
+          },
+        })
+      : [];
+    const consolidatedClassMarks = consolidateMarksByStudentAndSubject(rawClassMarks, dbMatrix);
+    const classAverageMap: Record<string, { sum: number; count: number }> = {};
+    consolidatedClassMarks.forEach((m) => {
+      const mapped = mapStudentMarkToMatrix(m, dbMatrix, activeStage);
+      if (mapped.hasValidScore) {
+        const key = String(m.subjectId);
+        if (!classAverageMap[key]) classAverageMap[key] = { sum: 0, count: 0 };
+        classAverageMap[key].sum += mapped.stageTotal;
+        classAverageMap[key].count += 1;
+      }
+    });
 
     const [commentaryRecord, montAssessment] = await Promise.all([
       prisma.studentCommentary.findFirst({
@@ -1642,7 +1674,7 @@ export async function exportReportCardPdf(req: Request, res: Response): Promise<
     let totalMaxSum = 0;
     let marksCount = 0;
 
-    const reportCard = studentMarks.flatMap((m) => {
+    const reportCard = consolidatedStudentMarks.flatMap((m) => {
       const mapped = mapStudentMarkToMatrix(m, dbMatrix, activeStage);
       const isAbsent = m.absent === '1' || m.absent === 'true';
       if (!mapped.hasValidScore && !isAbsent) return [];
@@ -1654,6 +1686,12 @@ export async function exportReportCardPdf(req: Request, res: Response): Promise<
         marksCount++;
       }
       const gradeRes = calculateGradeFromRanges(mapped.normalizedPercentage, gradingScale.ranges);
+
+      const avgData = classAverageMap[String(m.subjectId)];
+      const classAverage =
+        avgData && avgData.count > 0
+          ? Number((avgData.sum / avgData.count).toFixed(1))
+          : mapped.stageTotal;
 
       return [{
         id: m.id,
@@ -1669,7 +1707,7 @@ export async function exportReportCardPdf(req: Request, res: Response): Promise<
         grade: gradeRes.grade,
         remark: gradeRes.remark,
         absent: isAbsent,
-        classAverage: mapped.stageTotal,
+        classAverage,
       }];
     });
 
@@ -1792,7 +1830,7 @@ export async function exportBatchReportCardsPdf(req: Request, res: Response): Pr
     }
 
     const studentIds = enrolls.map((e) => e.student.id);
-    const [attendanceMap, gradingScale, montessoriRows] = await Promise.all([
+    const [attendanceMap, gradingScale, montessoriRows, allClassMarks] = await Promise.all([
       computeStudentAttendanceMap(prisma, {
         classId: Number(classId),
         sectionId: Number(sectionId),
@@ -1804,35 +1842,53 @@ export async function exportBatchReportCardsPdf(req: Request, res: Response): Pr
       prisma.montessoriAssessment.findMany({
         where: { studentId: { in: studentIds }, sessionId },
       }),
-    ]);
-
-    const montMap = new Map<number, any>();
-    montessoriRows.forEach((m) => montMap.set(m.studentId, m));
-
-    const studentCards = [];
-    for (const e of enrolls) {
-      const marks = await prisma.mark.findMany({
+      prisma.mark.findMany({
         where: {
-          studentId: e.student.id,
+          studentId: { in: studentIds },
           sessionId,
           branchId: req.branchId,
           ...(examId ? { examId: Number(examId) } : {}),
         },
         include: {
           subject: { select: { name: true, subjectCode: true } },
-          exam: { select: { name: true, resumptionDate: true } },
+          exam: { select: { name: true, resumptionDate: true, termId: true } },
         },
-      });
+      }),
+    ]);
 
-      const studentStageScope = resolveEffectiveMatrixStageForMarks(
-        dbMatrix,
-        reqStage ? String(reqStage) : 'FULL',
-        marks
-      );
-      const effStage = studentStageScope.activeStage;
-      const effColumns = studentStageScope.activeColumns;
-      const effMaxMarks = studentStageScope.activeMaxMarks;
-      const effIsCaOnly = studentStageScope.isCaOnlyStage;
+    const consolidatedAllMarks = consolidateMarksByStudentAndSubject(allClassMarks, dbMatrix);
+    const classStageScope = resolveEffectiveMatrixStageForMarks(
+      dbMatrix,
+      reqStage ? String(reqStage) : 'FULL',
+      consolidatedAllMarks
+    );
+    const effStage = classStageScope.activeStage;
+    const effColumns = classStageScope.activeColumns;
+    const effMaxMarks = classStageScope.activeMaxMarks;
+    const effIsCaOnly = classStageScope.isCaOnlyStage;
+
+    const batchClassAvgMap: Record<string, { sum: number; count: number }> = {};
+    const marksByStudentMap = new Map<number, any[]>();
+    for (const m of consolidatedAllMarks) {
+      const list = marksByStudentMap.get(m.studentId) || [];
+      list.push(m);
+      marksByStudentMap.set(m.studentId, list);
+
+      const mapped = mapStudentMarkToMatrix(m, dbMatrix, effStage);
+      if (mapped.hasValidScore) {
+        const key = String(m.subjectId);
+        if (!batchClassAvgMap[key]) batchClassAvgMap[key] = { sum: 0, count: 0 };
+        batchClassAvgMap[key].sum += mapped.stageTotal;
+        batchClassAvgMap[key].count += 1;
+      }
+    }
+
+    const montMap = new Map<number, any>();
+    montessoriRows.forEach((m) => montMap.set(m.studentId, m));
+
+    const studentCards = [];
+    for (const e of enrolls) {
+      const marks = marksByStudentMap.get(e.student.id) || [];
 
       let pctSum = 0;
       let totalScoreSum = 0;
@@ -1847,6 +1903,11 @@ export async function exportBatchReportCardsPdf(req: Request, res: Response): Pr
           totalMaxSum += rowMaxMarks;
           validCount++;
         }
+        const avgEntry = batchClassAvgMap[String(m.subjectId)];
+        const subjectClassAvg =
+          avgEntry && avgEntry.count > 0
+            ? Number((avgEntry.sum / avgEntry.count).toFixed(1))
+            : mapped.stageTotal;
         const gradeRes = calculateGradeFromRanges(mapped.normalizedPercentage, gradingScale.ranges);
         return {
           id: m.id,
@@ -1862,7 +1923,7 @@ export async function exportBatchReportCardsPdf(req: Request, res: Response): Pr
           grade: gradeRes.grade,
           remark: gradeRes.remark,
           absent: m.absent === '1' || m.absent === 'true',
-          classAverage: mapped.stageTotal,
+          classAverage: subjectClassAvg,
         };
       });
 

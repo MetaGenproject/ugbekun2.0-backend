@@ -816,8 +816,9 @@ export function mapStudentMarkToMatrix(
   practicalTotal = Math.round(practicalTotal * 100) / 100;
   stageTotal = Math.round(stageTotal * 100) / 100;
 
+  // Always evaluate against the active stage's full weight (e.g. 100 in FULL terminal) so blank components do not shrink total obtainable marks
   const effectiveMaxMarks =
-    recordedMaxMarks > 0 && hasValidScore ? recordedMaxMarks : activeMaxMarks;
+    activeMaxMarks > 0 ? activeMaxMarks : (recordedMaxMarks > 0 && hasValidScore ? recordedMaxMarks : 100);
 
   const normalizedPercentage =
     effectiveMaxMarks > 0 && hasValidScore
