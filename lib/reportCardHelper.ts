@@ -35,6 +35,7 @@ export interface SchoolReportBranding {
   rankingType: 'full' | 'topn' | 'hidden';
   rankingLimit: number;
   positionByClass: Record<string, ClassPositionPolicy>;
+  reportCardColorMode: 'color' | 'grayscale';
 }
 
 export interface ResolveBrandingOptions {
@@ -50,17 +51,25 @@ export interface TeacherSignatureConfig {
   byClass?: Record<string, string | null>;
   defaultShowPosition?: boolean;
   positionByClass?: Record<string, ClassPositionPolicy>;
+  reportCardColorMode?: 'color' | 'grayscale';
+}
+
+export function normalizeReportCardColorMode(raw?: unknown): 'color' | 'grayscale' {
+  const norm = String(raw || '').trim().toLowerCase();
+  return norm === 'grayscale' || norm === 'bw' || norm === 'monochrome' || norm === 'toner-saver'
+    ? 'grayscale'
+    : 'color';
 }
 
 /**
  * Parses the teacher signature and class position configuration stored in SystemSetting.defaultTeacherSignatureUrl.
  * Supports:
- * 1. JSON: { general?: string | null, byClass?: Record<classId, string | 'DISABLED' | null>, defaultShowPosition?: boolean, positionByClass?: Record<classId, ClassPositionPolicy> }
+ * 1. JSON: { general?: string | null, byClass?: Record<classId, string | 'DISABLED' | null>, defaultShowPosition?: boolean, positionByClass?: Record<classId, ClassPositionPolicy>, reportCardColorMode?: 'color' | 'grayscale' }
  * 2. Legacy string: "https://.../teacher_sig.png" (treated as general)
  */
 export function parseTeacherSignatureConfig(raw?: string | null): TeacherSignatureConfig {
   if (!raw || typeof raw !== 'string') {
-    return { general: null, byClass: {}, defaultShowPosition: true, positionByClass: {} };
+    return { general: null, byClass: {}, defaultShowPosition: true, positionByClass: {}, reportCardColorMode: 'color' };
   }
   const trimmed = raw.trim();
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
@@ -76,26 +85,30 @@ export function parseTeacherSignatureConfig(raw?: string | null): TeacherSignatu
             parsed.positionByClass && typeof parsed.positionByClass === 'object'
               ? parsed.positionByClass
               : {},
+          reportCardColorMode: normalizeReportCardColorMode(parsed.reportCardColorMode),
         };
       }
     } catch {
       // fallback
     }
   }
-  return { general: trimmed || null, byClass: {}, defaultShowPosition: true, positionByClass: {} };
+  return { general: trimmed || null, byClass: {}, defaultShowPosition: true, positionByClass: {}, reportCardColorMode: 'color' };
 }
 
 export function serializeTeacherSignatureConfig(config: TeacherSignatureConfig): string | null {
   const hasByClass = Object.keys(config.byClass || {}).length > 0;
   const hasPositionByClass = Object.keys(config.positionByClass || {}).length > 0;
   const hasCustomDefaultPos = config.defaultShowPosition === false;
+  const colorMode = normalizeReportCardColorMode(config.reportCardColorMode);
+  const hasCustomColorMode = colorMode === 'grayscale';
 
-  if (hasByClass || hasPositionByClass || hasCustomDefaultPos) {
+  if (hasByClass || hasPositionByClass || hasCustomDefaultPos || hasCustomColorMode) {
     return JSON.stringify({
       general: config.general || null,
       byClass: config.byClass || {},
       defaultShowPosition: config.defaultShowPosition !== false,
       positionByClass: config.positionByClass || {},
+      reportCardColorMode: colorMode,
     });
   }
   return config.general || null;
@@ -469,6 +482,7 @@ export async function resolveSchoolReportBranding(
     rankingType: posPolicy.rankingType,
     rankingLimit: posPolicy.rankingLimit,
     positionByClass: teacherSigConfig.positionByClass || {},
+    reportCardColorMode: normalizeReportCardColorMode(teacherSigConfig.reportCardColorMode),
   };
 }
 
@@ -1168,6 +1182,7 @@ export function buildReportCardRowsForStudent(params: {
 
     rows.push({
       id: m.id,
+      subjectId: item.subjectId,
       examName: m.exam?.name || 'Evaluation',
       subjectName: item.subjectName,
       subjectCode: item.subjectCode,

@@ -666,6 +666,7 @@ export async function getChildGrades(req: Request, res: Response): Promise<Respo
 
       return [{
         id: m.id,
+        subjectId: m.subjectId,
         examName: m.exam.name,
         subjectName: m.subject.name,
         subjectCode: m.subject.subjectCode,
@@ -1003,9 +1004,19 @@ export async function exportChildReportPdf(req: Request, res: Response): Promise
         resolveNextTermFees(req.studentBranchId, targetClassId),
       ]);
 
+      const rawColorMode = (req.query as any)?.colorMode;
+      const requestedColorMode: 'color' | 'grayscale' | undefined =
+        typeof rawColorMode === 'string' && ['grayscale', 'bw', 'b&w', 'monochrome', 'toner-saver'].includes(rawColorMode.trim().toLowerCase())
+          ? 'grayscale'
+          : typeof rawColorMode === 'string' && rawColorMode.trim().toLowerCase() === 'color'
+            ? 'color'
+            : undefined;
+
       const pdfBuffer = await generateCommentBasedReportCardPdf({
         schoolName: student.branch?.name || 'Ugbekun Schools',
         branchCode: student.branch?.code || 'GEN',
+        schoolBranding,
+        colorMode: requestedColorMode,
         studentName: `${student.lastName}, ${student.firstName}`,
         registerNo: student.registerNo,
         className: clsInfo.name,
@@ -1100,6 +1111,14 @@ export async function exportChildReportPdf(req: Request, res: Response): Promise
       const examName = assessment?.exam?.name || targetTermLabel;
       const resumptionDate = assessment?.exam?.resumptionDate || null;
 
+      const rawColorMode = (req.query as any)?.colorMode;
+      const requestedColorMode: 'color' | 'grayscale' | undefined =
+        typeof rawColorMode === 'string' && ['grayscale', 'bw', 'b&w', 'monochrome', 'toner-saver'].includes(rawColorMode.trim().toLowerCase())
+          ? 'grayscale'
+          : typeof rawColorMode === 'string' && rawColorMode.trim().toLowerCase() === 'color'
+            ? 'color'
+            : undefined;
+
       const pdfBuffer = await generateMontessoriReportCardPdf({
         schoolName: schoolBranding.schoolName || student.branch?.name || 'Ugbekun Schools',
         branchCode: schoolBranding.branchCode || student.branch?.code || 'GEN',
@@ -1113,6 +1132,7 @@ export async function exportChildReportPdf(req: Request, res: Response): Promise
         resumptionDate,
         formTeacherName: schoolBranding.classTeacherName || formTeacherName,
         schoolBranding,
+        colorMode: requestedColorMode,
       });
 
       const safeLastName = (student.lastName || 'Student').replace(/\s+/g, '_');
@@ -1258,6 +1278,7 @@ export async function exportChildReportPdf(req: Request, res: Response): Promise
       // ZERO DATA LEAKAGE IN PDF:
       return [{
         id: m.id,
+        subjectId: m.subjectId,
         examName: m.exam.name,
         subjectName: m.subject.name,
         subjectCode: m.subject.subjectCode,
@@ -1372,9 +1393,18 @@ export async function exportChildReportPdf(req: Request, res: Response): Promise
 
     const resumptionDate = studentMarks[0]?.exam.resumptionDate || schoolBranding.resumptionDate || null;
 
+    const rawColorMode = (req.query as any)?.colorMode;
+    const requestedColorMode: 'color' | 'grayscale' | undefined =
+      typeof rawColorMode === 'string' && ['grayscale', 'bw', 'b&w', 'monochrome', 'toner-saver'].includes(rawColorMode.trim().toLowerCase())
+        ? 'grayscale'
+        : typeof rawColorMode === 'string' && rawColorMode.trim().toLowerCase() === 'color'
+          ? 'color'
+          : undefined;
+
     const pdfBuffer = await generateReportCardPdf({
       schoolName: schoolBranding.schoolName || student.branch?.name || 'Ugbekun Schools',
       branchCode: schoolBranding.branchCode || student.branch?.code || 'GEN',
+      colorMode: requestedColorMode,
       studentName: `${student.lastName}, ${student.firstName}`,
       registerNo: student.registerNo,
       className,

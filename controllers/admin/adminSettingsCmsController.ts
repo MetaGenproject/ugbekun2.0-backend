@@ -10,6 +10,7 @@ import {
   parseTeacherSignatureConfig,
   serializeTeacherSignatureConfig,
   selectBestTeacherAllocation,
+  normalizeReportCardColorMode,
 } from '../../lib/reportCardHelper';
 import {
   getMyEduRideConfig,
@@ -238,7 +239,14 @@ export async function getSettings(req: Request, res: Response): Promise<Response
       }
     }
 
-    return res.json({ success: true, data: settings, branchName: branch?.name });
+    const sigConfigForGet = parseTeacherSignatureConfig(settings?.defaultTeacherSignatureUrl);
+    return res.json({
+      success: true,
+      data: settings
+        ? { ...settings, reportCardColorMode: normalizeReportCardColorMode(sigConfigForGet.reportCardColorMode) }
+        : settings,
+      branchName: branch?.name,
+    });
   } catch (error: any) {
     console.error('[SETTINGS] Fetch settings error:', error);
     return res.status(500).json({ success: false, message: error.message || 'Failed to fetch settings.' });
@@ -296,6 +304,7 @@ export async function updateSettings(req: Request, res: Response): Promise<Respo
       timezone,
       dateFormat,
       weeklyMintLimit,
+      reportCardColorMode,
     } = req.body;
 
     let processedLogoUrl = logoUrl;
@@ -314,7 +323,8 @@ export async function updateSettings(req: Request, res: Response): Promise<Respo
     const hasTeacherSigUpdate =
       Boolean(teacherSignatureBase64) ||
       Boolean(classTeacherSignatures) ||
-      defaultTeacherSignatureUrl !== undefined;
+      defaultTeacherSignatureUrl !== undefined ||
+      reportCardColorMode !== undefined;
 
     if (hasTeacherSigUpdate) {
       const currentSetting = await prisma.systemSetting.findUnique({
@@ -330,11 +340,16 @@ export async function updateSettings(req: Request, res: Response): Promise<Respo
         ? parseTeacherSignatureConfig(defaultTeacherSignatureUrl)
         : existingConfig;
 
-      // Always preserve existing byClass & positionByClass when non-JSON general string or empty string arrives
+      // Always preserve existing byClass, positionByClass & reportCardColorMode when non-JSON general string or empty string arrives
       if (!isIncomingJson) {
         sigConfig.byClass = existingConfig.byClass || {};
         sigConfig.positionByClass = existingConfig.positionByClass || {};
         sigConfig.defaultShowPosition = existingConfig.defaultShowPosition;
+        sigConfig.reportCardColorMode = existingConfig.reportCardColorMode;
+      }
+
+      if (reportCardColorMode !== undefined) {
+        sigConfig.reportCardColorMode = normalizeReportCardColorMode(reportCardColorMode);
       }
 
       if (teacherSignatureBase64) {
@@ -474,7 +489,12 @@ export async function updateSettings(req: Request, res: Response): Promise<Respo
     await cacheDel(`tenant:resolve:${branchId}`);
     await cacheDel('tenant:resolve:default');
 
-    return res.json({ success: true, message: 'System settings updated successfully.', data: updated });
+    const savedSigConfig = parseTeacherSignatureConfig(updated?.defaultTeacherSignatureUrl);
+    return res.json({
+      success: true,
+      message: 'System settings updated successfully.',
+      data: { ...updated, reportCardColorMode: normalizeReportCardColorMode(savedSigConfig.reportCardColorMode) },
+    });
   } catch (error: any) {
     console.error('[SETTINGS] Save settings error:', error);
     return res.status(500).json({ success: false, message: error.message || 'Failed to save system settings.' });

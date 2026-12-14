@@ -1487,7 +1487,13 @@ export async function uploadGradebookCsv(req: Request, res: Response): Promise<R
  * GET /api/teacher/report-cards/export-pdf
  */
 export async function exportReportCardPdf(req: Request, res: Response): Promise<Response | void> {
-  const { studentId, examId, rankingType = 'full', rankingLimit = 3, stage: reqStage } = req.query as any;
+  const { studentId, examId, rankingType = 'full', rankingLimit = 3, stage: reqStage, colorMode: rawColorMode } = req.query as any;
+  const requestedColorMode: 'color' | 'grayscale' | undefined =
+    typeof rawColorMode === 'string' && ['grayscale', 'bw', 'b&w', 'monochrome', 'toner-saver'].includes(rawColorMode.trim().toLowerCase())
+      ? 'grayscale'
+      : typeof rawColorMode === 'string' && rawColorMode.trim().toLowerCase() === 'color'
+        ? 'color'
+        : undefined;
   if (!studentId) {
     return res.status(400).json({ success: false, message: 'studentId is required.' });
   }
@@ -1574,6 +1580,7 @@ export async function exportReportCardPdf(req: Request, res: Response): Promise<
         birthday: student.birthday || null,
         attendanceSummary: att,
         schoolBranding,
+        colorMode: requestedColorMode,
       });
 
       res.setHeader('Content-Type', 'application/pdf');
@@ -1695,6 +1702,7 @@ export async function exportReportCardPdf(req: Request, res: Response): Promise<
 
       return [{
         id: m.id,
+        subjectId: m.subjectId,
         examName: m.exam.name,
         subjectName: m.subject.name,
         subjectCode: m.subject.subjectCode,
@@ -1721,6 +1729,7 @@ export async function exportReportCardPdf(req: Request, res: Response): Promise<
     const pdfBuffer = await generateReportCardPdf({
       schoolName: schoolBranding.schoolName || student.branch?.name || 'Ugbekun Schools',
       branchCode: schoolBranding.branchCode || student.branch?.code || 'GEN',
+      colorMode: requestedColorMode,
       studentName: `${student.lastName}, ${student.firstName}`,
       registerNo: student.registerNo,
       className: enroll.class.name,
@@ -1778,7 +1787,13 @@ export async function exportReportCardPdf(req: Request, res: Response): Promise<
  * GET /api/teacher/report-cards/export-batch-pdf
  */
 export async function exportBatchReportCardsPdf(req: Request, res: Response): Promise<Response | void> {
-  const { classId, sectionId, examId, stage: reqStage } = req.query as any;
+  const { classId, sectionId, examId, stage: reqStage, colorMode: rawColorMode } = req.query as any;
+  const requestedColorMode: 'color' | 'grayscale' | undefined =
+    typeof rawColorMode === 'string' && ['grayscale', 'bw', 'b&w', 'monochrome', 'toner-saver'].includes(rawColorMode.trim().toLowerCase())
+      ? 'grayscale'
+      : typeof rawColorMode === 'string' && rawColorMode.trim().toLowerCase() === 'color'
+        ? 'color'
+        : undefined;
   if (!classId || !sectionId) {
     return res.status(400).json({ success: false, message: 'classId and sectionId are required.' });
   }
@@ -1911,6 +1926,7 @@ export async function exportBatchReportCardsPdf(req: Request, res: Response): Pr
         const gradeRes = calculateGradeFromRanges(mapped.normalizedPercentage, gradingScale.ranges);
         return {
           id: m.id,
+          subjectId: m.subjectId,
           examName: m.exam.name,
           subjectName: m.subject.name,
           subjectCode: m.subject.subjectCode,
@@ -1986,6 +2002,7 @@ export async function exportBatchReportCardsPdf(req: Request, res: Response): Pr
       schoolName: schoolBranding.schoolName || branch?.name || 'Ugbekun Schools',
       branchCode: schoolBranding.branchCode || branch?.code || 'GEN',
       schoolBranding,
+      colorMode: requestedColorMode,
       students: studentCards,
     });
 

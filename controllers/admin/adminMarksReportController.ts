@@ -1446,6 +1446,7 @@ async function compileAdminStudentReportCardPdf(params: {
   stage?: string;
   rankingType?: string;
   rankingLimit?: number;
+  colorMode?: 'color' | 'grayscale';
 }) {
   const {
     branchId,
@@ -1457,6 +1458,7 @@ async function compileAdminStudentReportCardPdf(params: {
     stage: reqStage,
     rankingType = 'full',
     rankingLimit = 3,
+    colorMode,
   } = params;
 
   const studentEnroll = await prisma.enroll.findFirst({
@@ -1551,6 +1553,7 @@ async function compileAdminStudentReportCardPdf(params: {
       schoolName: schoolBranding.schoolName,
       branchCode: schoolBranding.branchCode,
       schoolBranding,
+      colorMode,
       studentName: `${student.lastName}, ${student.firstName}`,
       photo: student.photo,
       gender: student.gender,
@@ -1612,6 +1615,7 @@ async function compileAdminStudentReportCardPdf(params: {
       schoolName: schoolBranding.schoolName,
       branchCode: schoolBranding.branchCode,
       schoolBranding,
+      colorMode,
       studentName: `${student.lastName}, ${student.firstName}`,
       photo: student.photo,
       gender: student.gender,
@@ -1781,6 +1785,7 @@ async function compileAdminStudentReportCardPdf(params: {
     schoolName: schoolBranding.schoolName,
     branchCode: schoolBranding.branchCode,
     schoolBranding: { ...schoolBranding, showPosition: showPositionOnCard, rankingType: effectiveRankingType },
+    colorMode,
     studentName: `${student.lastName}, ${student.firstName}`,
     photo: student.photo,
     gender: student.gender,
@@ -1846,7 +1851,13 @@ async function compileAdminStudentReportCardPdf(params: {
  */
 export async function exportReportCardPdf(req: Request, res: Response): Promise<Response | void> {
   const branchId = req.branchId;
-  const { classId, sectionId, studentId, rankingType = 'full', rankingLimit = 3, sessionId: reqSessionId, stage, termId } = (req.query || {}) as any;
+  const { classId, sectionId, studentId, rankingType = 'full', rankingLimit = 3, sessionId: reqSessionId, stage, termId, colorMode: rawColorMode } = (req.query || {}) as any;
+  const normalizedColorMode: 'color' | 'grayscale' | undefined =
+    typeof rawColorMode === 'string' && ['grayscale', 'bw', 'b&w', 'monochrome', 'toner-saver'].includes(rawColorMode.trim().toLowerCase())
+      ? 'grayscale'
+      : typeof rawColorMode === 'string' && rawColorMode.trim().toLowerCase() === 'color'
+        ? 'color'
+        : undefined;
 
   if (!classId || !sectionId || !studentId || !branchId) {
     return res.status(400).json({ success: false, message: 'classId, sectionId, and studentId are required.' });
@@ -1863,6 +1874,7 @@ export async function exportReportCardPdf(req: Request, res: Response): Promise<
       stage: stage ? String(stage) : undefined,
       rankingType: String(rankingType),
       rankingLimit: Number(rankingLimit) || 3,
+      colorMode: normalizedColorMode,
     });
 
     if (!compiled) {
@@ -1897,7 +1909,14 @@ export async function sendStudentReportCardWhatsApp(req: Request, res: Response)
     rankingType = 'full',
     rankingLimit = 3,
     phone: overridePhone,
+    colorMode: rawColorMode,
   } = (req.body || {}) as any;
+  const normalizedColorMode: 'color' | 'grayscale' | undefined =
+    typeof rawColorMode === 'string' && ['grayscale', 'bw', 'b&w', 'monochrome', 'toner-saver'].includes(rawColorMode.trim().toLowerCase())
+      ? 'grayscale'
+      : typeof rawColorMode === 'string' && rawColorMode.trim().toLowerCase() === 'color'
+        ? 'color'
+        : undefined;
 
   if (!branchId || !studentId || !classId || !sectionId) {
     return res.status(400).json({
@@ -1917,6 +1936,7 @@ export async function sendStudentReportCardWhatsApp(req: Request, res: Response)
       stage: stage ? String(stage) : undefined,
       rankingType: String(rankingType),
       rankingLimit: Number(rankingLimit) || 3,
+      colorMode: normalizedColorMode,
     });
 
     if (!compiled) {
@@ -2048,7 +2068,13 @@ export async function downloadSharedReportCardPdf(req: Request, res: Response): 
  */
 export async function exportBatchReportCardsPdf(req: Request, res: Response): Promise<Response | void> {
   const branchId = req.branchId;
-  const { classId, sectionId, rankingType = 'full', rankingLimit = 3, sessionId: reqSessionId, stage, termId } = (req.query || {}) as any;
+  const { classId, sectionId, rankingType = 'full', rankingLimit = 3, sessionId: reqSessionId, stage, termId, colorMode: rawColorMode } = (req.query || {}) as any;
+  const normalizedColorMode: 'color' | 'grayscale' | undefined =
+    typeof rawColorMode === 'string' && ['grayscale', 'bw', 'b&w', 'monochrome', 'toner-saver'].includes(rawColorMode.trim().toLowerCase())
+      ? 'grayscale'
+      : typeof rawColorMode === 'string' && rawColorMode.trim().toLowerCase() === 'color'
+        ? 'color'
+        : undefined;
 
   if (!classId || !sectionId) {
     return res.status(400).json({ success: false, message: 'classId and sectionId are required.' });
@@ -2336,6 +2362,7 @@ export async function exportBatchReportCardsPdf(req: Request, res: Response): Pr
         showPosition: showPositionOnBatch,
         rankingType: effectiveBatchRankingType,
       },
+      colorMode: normalizedColorMode,
       className,
       sectionName,
       sessionName,

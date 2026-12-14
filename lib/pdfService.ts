@@ -459,7 +459,7 @@ function deduplicateReportCardSubjects(reportCard, resolvedComponents) {
   const map = new Map();
 
   for (const row of reportCard) {
-    const key = String(row.subjectId || row.subjectCode || row.subjectName || row.id || '')
+    const key = String(row.subjectId || row.subjectName || row.subjectCode || row.id || '')
       .trim()
       .toUpperCase();
     if (!key) {
@@ -524,6 +524,43 @@ function deduplicateReportCardSubjects(reportCard, resolvedComponents) {
   return Array.from(map.values());
 }
 
+function isGrayscaleColorMode(params: any, branding: any = {}): boolean {
+  const raw = params?.colorMode ?? branding?.reportCardColorMode ?? 'color';
+  const norm = String(raw || '').trim().toLowerCase();
+  return norm === 'grayscale' || norm === 'bw' || norm === 'monochrome' || norm === 'toner-saver';
+}
+
+function resolveReportCardColors(
+  params: any,
+  branding: any = {},
+  defaultPrimary = '#1e3a8a',
+  defaultSecondary = '#0284c7'
+) {
+  const isTonerSaver = isGrayscaleColorMode(params, branding);
+  if (isTonerSaver) {
+    return {
+      isTonerSaver: true,
+      primaryColor: '#111827',
+      secondaryColor: '#374151',
+      darkColor: '#000000',
+      textMuted: '#334155',
+      lightBorder: '#94a3b8',
+      lightBg: '#f8fafc',
+      summaryBg: '#f1f5f9',
+    };
+  }
+  return {
+    isTonerSaver: false,
+    primaryColor: sanitizeHexColor(params.primaryColor || branding.primaryColor, defaultPrimary),
+    secondaryColor: sanitizeHexColor(params.secondaryColor || branding.secondaryColor, defaultSecondary),
+    darkColor: '#0f172a',
+    textMuted: '#475569',
+    lightBorder: '#e2e8f0',
+    lightBg: '#f8fafc',
+    summaryBg: '#eff6ff',
+  };
+}
+
 function drawBrandedReportHeader(doc, params, colors) {
   const {
     schoolName = 'Ugbekun Schools',
@@ -539,16 +576,22 @@ function drawBrandedReportHeader(doc, params, colors) {
     logoBuffer = null,
   } = params;
 
-  const { primaryColor, secondaryColor } = colors;
+  const { primaryColor, secondaryColor, isTonerSaver = false } = colors;
 
   // Institutional A4 Header Banner (Y: 16 to 84, Height: 68pt, X: 24, W: 547)
   const headerY = 16;
   const headerH = 68;
-  doc.rect(24, headerY, 547, headerH).fill(primaryColor);
-  doc.rect(24, headerY + headerH - 3, 547, 3).fill(secondaryColor);
+  if (isTonerSaver) {
+    doc.rect(24, headerY, 547, headerH).fill('#ffffff').stroke('#111827');
+    doc.rect(24, headerY + headerH - 2.5, 547, 2.5).fill('#111827');
+    doc.roundedRect(31, 22, 52, 52, 5).fill('#ffffff').stroke('#94a3b8');
+  } else {
+    doc.rect(24, headerY, 547, headerH).fill(primaryColor);
+    doc.rect(24, headerY + headerH - 3, 547, 3).fill(secondaryColor);
+    doc.roundedRect(31, 22, 52, 52, 5).fill('#ffffff');
+  }
 
   // Left: School Logo Box (X: 31, Y: 22, W: 52, H: 52)
-  doc.roundedRect(31, 22, 52, 52, 5).fill('#ffffff');
   const drewLogo = safeDrawPdfImage(doc, logoBuffer, 33, 24, {
     fit: [48, 48],
     align: 'center',
@@ -561,7 +604,7 @@ function drawBrandedReportHeader(doc, params, colors) {
       .slice(0, 2)
       .map((w) => w[0]?.toUpperCase() || '')
       .join('');
-    doc.fillColor(primaryColor)
+    doc.fillColor(isTonerSaver ? '#111827' : primaryColor)
       .font('Helvetica-Bold')
       .fontSize(14)
       .text(initials || 'SCH', 31, 41, { width: 52, height: 16, align: 'center', lineBreak: false });
@@ -570,9 +613,13 @@ function drawBrandedReportHeader(doc, params, colors) {
   // Center: School Name, Motto, Address, Contact & Report Subtitle (strictly non-overlapping Y slots)
   const centerX = 91;
   const centerW = 340;
+  const mainInk = isTonerSaver ? '#000000' : '#ffffff';
+  const subInk = isTonerSaver ? '#334155' : '#e0f2fe';
+  const addrInk = isTonerSaver ? '#334155' : '#f1f5f9';
+  const metaInk = isTonerSaver ? '#334155' : '#e2e8f0';
 
   // Slot 1 (Y: 20): School Name
-  doc.fillColor('#ffffff')
+  doc.fillColor(mainInk)
     .font('Helvetica-Bold')
     .fontSize(12)
     .text(String(schoolName).toUpperCase(), centerX, 20, {
@@ -585,7 +632,7 @@ function drawBrandedReportHeader(doc, params, colors) {
 
   // Slot 2 (Y: 34): Tagline / Motto
   if (tagline) {
-    doc.fillColor('#e0f2fe')
+    doc.fillColor(subInk)
       .font('Helvetica-Oblique')
       .fontSize(7.5)
       .text(`"${tagline}"`, centerX, 34, {
@@ -605,7 +652,7 @@ function drawBrandedReportHeader(doc, params, colors) {
   const contactLine = contactItems.join('  •  ');
 
   if (schoolAddress && contactLine) {
-    doc.fillColor('#f1f5f9')
+    doc.fillColor(addrInk)
       .font('Helvetica')
       .fontSize(6.8)
       .text(String(schoolAddress), centerX, 45, {
@@ -616,7 +663,7 @@ function drawBrandedReportHeader(doc, params, colors) {
         ellipsis: true,
       });
     // Slot 4 (Y: 55): Phone / Email / Website on its own dedicated line
-    doc.fillColor('#e2e8f0')
+    doc.fillColor(metaInk)
       .font('Helvetica')
       .fontSize(6.6)
       .text(contactLine, centerX, 55, {
@@ -627,7 +674,7 @@ function drawBrandedReportHeader(doc, params, colors) {
         ellipsis: true,
       });
   } else if (schoolAddress || contactLine) {
-    doc.fillColor('#f1f5f9')
+    doc.fillColor(addrInk)
       .font('Helvetica')
       .fontSize(6.8)
       .text(String(schoolAddress || contactLine), centerX, 46, {
@@ -640,7 +687,7 @@ function drawBrandedReportHeader(doc, params, colors) {
   }
 
   // Slot 5 (Y: 67): Official Report Subtitle
-  doc.fillColor('#ffffff')
+  doc.fillColor(mainInk)
     .font('Helvetica-Bold')
     .fontSize(7.3)
     .text(reportSubtitle, centerX, 67, {
@@ -652,7 +699,7 @@ function drawBrandedReportHeader(doc, params, colors) {
     });
 
   // Right: Term, Session, Branch & Issue Date Metadata (X: 435, W: 129)
-  doc.fillColor('#ffffff')
+  doc.fillColor(mainInk)
     .font('Helvetica-Bold')
     .fontSize(8.5)
     .text(String(termName || 'Term Report').toUpperCase(), 435, 22, {
@@ -665,7 +712,7 @@ function drawBrandedReportHeader(doc, params, colors) {
 
   doc.font('Helvetica')
     .fontSize(7.2)
-    .fillColor('#e2e8f0')
+    .fillColor(metaInk)
     .text(`Session: ${sessionName || 'Active'}`, 435, 36, { width: 129, height: 10, align: 'right', lineBreak: false })
     .text(`Branch: ${branchCode || 'MAIN'}`, 435, 48, { width: 129, height: 10, align: 'right', lineBreak: false })
     .text(`Issued: ${new Date().toLocaleDateString('en-GB')}`, 435, 60, { width: 129, height: 10, align: 'right', lineBreak: false });
@@ -757,7 +804,7 @@ function drawStudentBioWithPhoto(doc, params, y, colors) {
     .text(`${genderDisplay}  •  ${dobDisplay}`, 98, r4, { width: 174, height: 11, lineBreak: false });
 
   // Vertical divider between Column 1 and Column 2
-  doc.moveTo(278, y + 6).lineTo(278, y + boxHeight - 6).stroke('#e2e8f0');
+  doc.moveTo(278, y + 6).lineTo(278, y + boxHeight - 6).stroke(lightBorder);
 
   // Column 2 (X: 288 to 506): Academic & Attendance Summary
   const attPresent = attendance?.present ?? null;
@@ -820,7 +867,7 @@ function resolveTraitRatingMeta(rawVal) {
 }
 
 function drawPsychomotorAndAffectiveGrid(doc, params, y, colors, options: any = {}) {
-  const { primaryColor, secondaryColor, darkColor, textMuted, lightBorder, lightBg } = colors;
+  const { primaryColor, secondaryColor, darkColor, textMuted, lightBorder, lightBg, isTonerSaver = false } = colors;
   const psychomotor = params.psychomotor || params.assessment || {};
   const affective = params.affective || params.assessment || {};
   const gradingRanges = Array.isArray(params.gradingRanges) && params.gradingRanges.length > 0
@@ -857,14 +904,22 @@ function drawPsychomotorAndAffectiveGrid(doc, params, y, colors, options: any = 
   y += 12;
 
   // Left Table Header: Psychomotor Assessment
-  doc.rect(leftX, y, tableW, headerH).fill(primaryColor);
-  doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7)
+  if (isTonerSaver) {
+    doc.rect(leftX, y, tableW, headerH).fill('#f1f5f9').stroke('#111827');
+  } else {
+    doc.rect(leftX, y, tableW, headerH).fill(primaryColor);
+  }
+  doc.fillColor(isTonerSaver ? '#000000' : '#ffffff').font('Helvetica-Bold').fontSize(7)
     .text('PSYCHOMOTOR SKILLS ASSESSMENT', leftX + 6, y + (headerH - 7) / 2, { width: 152, height: 9, lineBreak: false })
     .text('SCALE (1-5) & RATING', leftX + 160, y + (headerH - 7) / 2, { width: 104, height: 9, align: 'right', lineBreak: false });
 
   // Right Table Header: Affective & Behavioral Assessment
-  doc.rect(rightX, y, tableW, headerH).fill(secondaryColor);
-  doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7)
+  if (isTonerSaver) {
+    doc.rect(rightX, y, tableW, headerH).fill('#f1f5f9').stroke('#111827');
+  } else {
+    doc.rect(rightX, y, tableW, headerH).fill(secondaryColor);
+  }
+  doc.fillColor(isTonerSaver ? '#000000' : '#ffffff').font('Helvetica-Bold').fontSize(7)
     .text('AFFECTIVE & BEHAVIORAL TRAITS', rightX + 6, y + (headerH - 7) / 2, { width: 152, height: 9, lineBreak: false })
     .text('SCALE (1-5) & RATING', rightX + 160, y + (headerH - 7) / 2, { width: 104, height: 9, align: 'right', lineBreak: false });
 
@@ -906,8 +961,8 @@ function drawPsychomotorAndAffectiveGrid(doc, params, y, colors, options: any = 
         doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(6.2)
           .text(String(s), bx, boxY + (boxH - 6) / 2, { width: boxW, height: boxH, align: 'center', lineBreak: false });
       } else {
-        doc.roundedRect(bx, boxY, boxW, boxH, 1.5).stroke('#cbd5e1');
-        doc.fillColor('#94a3b8').font('Helvetica').fontSize(6)
+        doc.roundedRect(bx, boxY, boxW, boxH, 1.5).stroke(lightBorder);
+        doc.fillColor(isTonerSaver ? '#475569' : '#94a3b8').font('Helvetica').fontSize(6)
           .text(String(s), bx, boxY + (boxH - 6) / 2, { width: boxW, height: boxH, align: 'center', lineBreak: false });
       }
       doc.restore();
@@ -971,7 +1026,7 @@ function drawBrandedRemarksAndSignatures(doc, params, y, colors) {
     isProgressSlip = false,
   } = params;
 
-  const { primaryColor, secondaryColor, darkColor, textMuted, lightBorder, lightBg } = colors;
+  const { primaryColor, secondaryColor, darkColor, textMuted, lightBorder, lightBg, isTonerSaver = false } = colors;
 
   // Ensure the bottom endorsement + footer section covers the bottom of the A4 page cleanly
   // Target footer Y is 812pt on the 841.89pt A4 page.
@@ -1008,13 +1063,23 @@ function drawBrandedRemarksAndSignatures(doc, params, y, colors) {
 
   // Header bars inside comment boxes
   const boxHeaderH = 14.5;
-  doc.rect(leftBoxX, boxStartY, colW, boxHeaderH).fill(primaryColor);
-  doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7)
-    .text("CLASS TEACHER'S REMARK & ENDORSEMENT", leftBoxX + 6, boxStartY + 3.8, { width: colW - 12, height: 9, lineBreak: false });
+  if (isTonerSaver) {
+    doc.rect(leftBoxX, boxStartY, colW, boxHeaderH).fill('#f1f5f9').stroke('#111827');
+    doc.fillColor('#000000').font('Helvetica-Bold').fontSize(7)
+      .text("CLASS TEACHER'S REMARK & ENDORSEMENT", leftBoxX + 6, boxStartY + 3.8, { width: colW - 12, height: 9, lineBreak: false });
 
-  doc.rect(rightBoxX, boxStartY, colW, boxHeaderH).fill(secondaryColor);
-  doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7)
-    .text("PRINCIPAL'S / HEAD TEACHER'S ENDORSEMENT", rightBoxX + 6, boxStartY + 3.8, { width: colW - 12, height: 9, lineBreak: false });
+    doc.rect(rightBoxX, boxStartY, colW, boxHeaderH).fill('#f1f5f9').stroke('#111827');
+    doc.fillColor('#000000').font('Helvetica-Bold').fontSize(7)
+      .text("PRINCIPAL'S / HEAD TEACHER'S ENDORSEMENT", rightBoxX + 6, boxStartY + 3.8, { width: colW - 12, height: 9, lineBreak: false });
+  } else {
+    doc.rect(leftBoxX, boxStartY, colW, boxHeaderH).fill(primaryColor);
+    doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7)
+      .text("CLASS TEACHER'S REMARK & ENDORSEMENT", leftBoxX + 6, boxStartY + 3.8, { width: colW - 12, height: 9, lineBreak: false });
+
+    doc.rect(rightBoxX, boxStartY, colW, boxHeaderH).fill(secondaryColor);
+    doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7)
+      .text("PRINCIPAL'S / HEAD TEACHER'S ENDORSEMENT", rightBoxX + 6, boxStartY + 3.8, { width: colW - 12, height: 9, lineBreak: false });
+  }
 
   const resolvedTeacherRemark =
     teacherComment ||
@@ -1046,8 +1111,8 @@ function drawBrandedRemarksAndSignatures(doc, params, y, colors) {
     });
 
   // Horizontal divider inside each box separating remark from signature row
-  doc.moveTo(leftBoxX + 6, sigDivY).lineTo(leftBoxX + colW - 6, sigDivY).stroke('#e2e8f0');
-  doc.moveTo(rightBoxX + 6, sigDivY).lineTo(rightBoxX + colW - 6, sigDivY).stroke('#e2e8f0');
+  doc.moveTo(leftBoxX + 6, sigDivY).lineTo(leftBoxX + colW - 6, sigDivY).stroke(lightBorder);
+  doc.moveTo(rightBoxX + 6, sigDivY).lineTo(rightBoxX + colW - 6, sigDivY).stroke(lightBorder);
 
   // Teacher Name & Signature on Left Box bottom row
   doc.fillColor(darkColor).font('Helvetica-Bold').fontSize(7.2)
@@ -1087,7 +1152,7 @@ function drawBrandedRemarksAndSignatures(doc, params, y, colors) {
 
   // 3. Single-Page Anchored Footer at Bottom of A4 Sheet
   const footerY = Math.min(Math.max(boxStartY + boxHeight + 6, targetFooterY), 815);
-  doc.moveTo(24, footerY).lineTo(571, footerY).stroke('#e2e8f0');
+  doc.moveTo(24, footerY).lineTo(571, footerY).stroke(lightBorder);
   doc.fillColor(textMuted).font('Helvetica').fontSize(6.5)
     .text(
       `Official A4 Academic Dossier • ${schoolName} • Generated & Verified on ${new Date().toLocaleDateString('en-GB')}`,
@@ -1187,15 +1252,9 @@ function drawStandardReportCard(doc, params) {
       ? (resolvedComponents[0]?.label || resolvedComponents[0]?.code || stage)
       : 'Terminal Evaluation';
 
-  // Dynamic School Brand Colors
-  const primaryColor = sanitizeHexColor(params.primaryColor || branding.primaryColor, '#1e3a8a');
-  const secondaryColor = sanitizeHexColor(params.secondaryColor || branding.secondaryColor, '#0284c7');
-  const darkColor = '#0f172a';
-  const textMuted = '#475569';
-  const lightBorder = '#e2e8f0';
-  const lightBg = '#f8fafc';
-
-  const colors = { primaryColor, secondaryColor, darkColor, textMuted, lightBorder, lightBg };
+  // Dynamic School Brand Colors (or High-Contrast Toner-Saver Monochrome)
+  const colors = resolveReportCardColors(params, branding, '#1e3a8a', '#0284c7');
+  const { primaryColor, secondaryColor, darkColor, textMuted, lightBorder, lightBg, summaryBg, isTonerSaver } = colors;
 
   const effectiveRankingType =
     params.showPosition === false || branding.showPosition === false
@@ -1389,8 +1448,13 @@ function drawStandardReportCard(doc, params) {
   const rowHeight = Math.min(24.5, Math.max(12.5, availableForSubjectRows / effectiveRowCount));
   const rowFontSize = rowHeight < 13.5 ? 7 : rowHeight < 16 ? 7.5 : 8;
 
-  doc.rect(24, y, 547, headerRowH).fill(primaryColor);
-  doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7);
+  if (isTonerSaver) {
+    doc.rect(24, y, 547, headerRowH).fill('#f1f5f9').stroke('#111827');
+    doc.fillColor('#000000').font('Helvetica-Bold').fontSize(7);
+  } else {
+    doc.rect(24, y, 547, headerRowH).fill(primaryColor);
+    doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7);
+  }
 
   const numCompCols = resolvedComponents.length;
   const codeX = 28;
@@ -1507,7 +1571,7 @@ function drawStandardReportCard(doc, params) {
   }
 
   // Summary / Aggregate Footer Row inside Subject Table
-  doc.rect(24, y, 547, sumRowH).fill('#eff6ff').stroke(lightBorder);
+  doc.rect(24, y, 547, sumRowH).fill(summaryBg).stroke(lightBorder);
   const sumTextY = y + (sumRowH - 7.5) / 2;
   doc.fillColor(primaryColor).font('Helvetica-Bold').fontSize(7.4)
     .text('CUMULATIVE PERFORMANCE SUMMARY', codeX, sumTextY, { width: 220, height: 10, lineBreak: false })
@@ -1596,13 +1660,8 @@ function drawMontessoriReportCard(doc, params) {
     principalSignatureBuffer = null,
   } = params;
 
-  const primaryColor = sanitizeHexColor(params.primaryColor || branding.primaryColor, '#059669');
-  const secondaryColor = sanitizeHexColor(params.secondaryColor || branding.secondaryColor, '#4f46e5');
-  const darkColor = '#0f172a';
-  const textMuted = '#475569';
-  const lightBorder = '#e2e8f0';
-  const lightBg = '#f8fafc';
-  const colors = { primaryColor, secondaryColor, darkColor, textMuted, lightBorder, lightBg };
+  const colors = resolveReportCardColors(params, branding, '#059669', '#4f46e5');
+  const { primaryColor, secondaryColor, darkColor, textMuted, lightBorder, lightBg, isTonerSaver } = colors;
 
   const drawRatingPills = (doc, x, y, width, activeRating) => {
     const rubrics = ['EM', 'DV', 'AC', 'MS'];
@@ -1683,10 +1742,17 @@ function drawMontessoriReportCard(doc, params) {
   doc.fillColor(primaryColor).font('Helvetica-Bold').fontSize(9.5).text('1. PSYCHOMOTOR DEVELOPMENT', 24, y, { lineBreak: false });
   y += 12;
 
-  doc.rect(24, y, 547, 17).fill(primaryColor);
-  doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7.5)
-    .text('DEVELOPMENTAL TRAIT', 36, y + 4.5, { width: 280, lineBreak: false })
-    .text('ASSESSMENT RATING [EM / DV / AC / MS]', 340, y + 4.5, { width: 215, align: 'center', lineBreak: false });
+  if (isTonerSaver) {
+    doc.rect(24, y, 547, 17).fill('#f1f5f9').stroke('#111827');
+    doc.fillColor('#000000').font('Helvetica-Bold').fontSize(7.5)
+      .text('DEVELOPMENTAL TRAIT', 36, y + 4.5, { width: 280, lineBreak: false })
+      .text('ASSESSMENT RATING [EM / DV / AC / MS]', 340, y + 4.5, { width: 215, align: 'center', lineBreak: false });
+  } else {
+    doc.rect(24, y, 547, 17).fill(primaryColor);
+    doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7.5)
+      .text('DEVELOPMENTAL TRAIT', 36, y + 4.5, { width: 280, lineBreak: false })
+      .text('ASSESSMENT RATING [EM / DV / AC / MS]', 340, y + 4.5, { width: 215, align: 'center', lineBreak: false });
+  }
   y += 17;
 
   const psychomotorTraits = [
@@ -1715,10 +1781,17 @@ function drawMontessoriReportCard(doc, params) {
   doc.fillColor(secondaryColor).font('Helvetica-Bold').fontSize(9.5).text('2. AFFECTIVE & SOCIAL BEHAVIOR', 24, y, { lineBreak: false });
   y += 12;
 
-  doc.rect(24, y, 547, 17).fill(secondaryColor);
-  doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7.5)
-    .text('BEHAVIORAL ATTRIBUTE', 36, y + 4.5, { width: 280, lineBreak: false })
-    .text('ASSESSMENT RATING [EM / DV / AC / MS]', 340, y + 4.5, { width: 215, align: 'center', lineBreak: false });
+  if (isTonerSaver) {
+    doc.rect(24, y, 547, 17).fill('#f1f5f9').stroke('#111827');
+    doc.fillColor('#000000').font('Helvetica-Bold').fontSize(7.5)
+      .text('BEHAVIORAL ATTRIBUTE', 36, y + 4.5, { width: 280, lineBreak: false })
+      .text('ASSESSMENT RATING [EM / DV / AC / MS]', 340, y + 4.5, { width: 215, align: 'center', lineBreak: false });
+  } else {
+    doc.rect(24, y, 547, 17).fill(secondaryColor);
+    doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7.5)
+      .text('BEHAVIORAL ATTRIBUTE', 36, y + 4.5, { width: 280, lineBreak: false })
+      .text('ASSESSMENT RATING [EM / DV / AC / MS]', 340, y + 4.5, { width: 215, align: 'center', lineBreak: false });
+  }
   y += 17;
 
   const affectiveTraits = [
@@ -1796,13 +1869,8 @@ function drawCommentBasedReportCard(doc, params) {
     principalSignatureBuffer = null,
   } = params;
 
-  const primaryColor = sanitizeHexColor(params.primaryColor || branding.primaryColor, '#0d9488');
-  const secondaryColor = sanitizeHexColor(params.secondaryColor || branding.secondaryColor, '#0284c7');
-  const darkColor = '#0f172a';
-  const textMuted = '#475569';
-  const lightBorder = '#e2e8f0';
-  const lightBg = '#f8fafc';
-  const colors = { primaryColor, secondaryColor, darkColor, textMuted, lightBorder, lightBg };
+  const colors = resolveReportCardColors(params, branding, '#0d9488', '#0284c7');
+  const { primaryColor, darkColor, textMuted, lightBorder, lightBg, isTonerSaver } = colors;
 
   drawBrandedReportHeader(
     doc,
@@ -1849,11 +1917,19 @@ function drawCommentBasedReportCard(doc, params) {
   doc.fillColor(primaryColor).font('Helvetica-Bold').fontSize(8.5).text('1. LEARNING DOMAINS & QUALITATIVE OBSERVATIONS', 24, y, { lineBreak: false });
   y += 11;
 
-  doc.rect(24, y, 547, 16).fill(primaryColor);
-  doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7.2)
-    .text('LEARNING DOMAIN / SUBJECT', 32, y + 4.5, { width: 145, lineBreak: false })
-    .text('TEACHER QUALITATIVE OBSERVATION', 182, y + 4.5, { width: 270, lineBreak: false })
-    .text('RATING (1-5)', 460, y + 4.5, { width: 100, align: 'center', lineBreak: false });
+  if (isTonerSaver) {
+    doc.rect(24, y, 547, 16).fill('#f1f5f9').stroke('#111827');
+    doc.fillColor('#000000').font('Helvetica-Bold').fontSize(7.2)
+      .text('LEARNING DOMAIN / SUBJECT', 32, y + 4.5, { width: 145, lineBreak: false })
+      .text('TEACHER QUALITATIVE OBSERVATION', 182, y + 4.5, { width: 270, lineBreak: false })
+      .text('RATING (1-5)', 460, y + 4.5, { width: 100, align: 'center', lineBreak: false });
+  } else {
+    doc.rect(24, y, 547, 16).fill(primaryColor);
+    doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7.2)
+      .text('LEARNING DOMAIN / SUBJECT', 32, y + 4.5, { width: 145, lineBreak: false })
+      .text('TEACHER QUALITATIVE OBSERVATION', 182, y + 4.5, { width: 270, lineBreak: false })
+      .text('RATING (1-5)', 460, y + 4.5, { width: 100, align: 'center', lineBreak: false });
+  }
   y += 16;
 
   if (!subjectComments || subjectComments.length === 0) {
@@ -1918,6 +1994,7 @@ function drawCommentBasedReportCard(doc, params) {
 
 async function preloadReportCardAssetBuffers(params) {
   const branding = params.schoolBranding || {};
+  const grayscale = isGrayscaleColorMode(params, branding);
   const logoSrc = params.logoUrl || branding.logoUrl || null;
   const studentPhotoSrc = params.studentPhoto || params.photo || null;
   const teacherSigSrc =
@@ -1932,10 +2009,10 @@ async function preloadReportCardAssetBuffers(params) {
 
   const [logoBuffer, studentPhotoBuffer, teacherSignatureBuffer, principalSignatureBuffer] =
     await Promise.all([
-      params.logoBuffer ? Promise.resolve(params.logoBuffer) : fetchImage(logoSrc),
-      params.studentPhotoBuffer ? Promise.resolve(params.studentPhotoBuffer) : fetchImage(studentPhotoSrc),
-      params.teacherSignatureBuffer ? Promise.resolve(params.teacherSignatureBuffer) : fetchImage(teacherSigSrc),
-      params.principalSignatureBuffer ? Promise.resolve(params.principalSignatureBuffer) : fetchImage(principalSigSrc),
+      params.logoBuffer ? Promise.resolve(params.logoBuffer) : fetchImage(logoSrc, grayscale),
+      params.studentPhotoBuffer ? Promise.resolve(params.studentPhotoBuffer) : fetchImage(studentPhotoSrc, grayscale),
+      params.teacherSignatureBuffer ? Promise.resolve(params.teacherSignatureBuffer) : fetchImage(teacherSigSrc, grayscale),
+      params.principalSignatureBuffer ? Promise.resolve(params.principalSignatureBuffer) : fetchImage(principalSigSrc, grayscale),
     ]);
 
   return {
@@ -2064,6 +2141,7 @@ function generateBatchClassReportCardsPdf(params) {
         return;
       }
 
+      const batchGrayscale = isGrayscaleColorMode(params, schoolBranding);
       // Preload shared school logo & signatures once for the entire class batch
       const sharedAssets = await preloadReportCardAssetBuffers({
         ...params,
@@ -2076,7 +2154,7 @@ function generateBatchClassReportCardsPdf(params) {
           doc.addPage();
         }
 
-        const studentPhotoBuffer = await fetchImage(student.photo || student.studentPhoto || null);
+        const studentPhotoBuffer = await fetchImage(student.photo || student.studentPhoto || null, batchGrayscale);
 
         const studentParams = {
           schoolName,
@@ -2085,6 +2163,7 @@ function generateBatchClassReportCardsPdf(params) {
           sectionName,
           sessionName,
           schoolBranding,
+          colorMode: params.colorMode,
           logoBuffer: sharedAssets.logoBuffer,
           teacherSignatureBuffer: sharedAssets.teacherSignatureBuffer,
           principalSignatureBuffer: sharedAssets.principalSignatureBuffer,
@@ -2158,16 +2237,23 @@ function fetchHttpBuffer(
   });
 }
 
-function toPdfFriendlyCloudinaryUrl(url: string): string {
+function toPdfFriendlyCloudinaryUrl(url: string, grayscale = false): string {
   if (!url || !url.includes('res.cloudinary.com') || !url.includes('/image/upload/')) {
     return url;
   }
   const normalized = url.replace(/\.(webp|svg|gif|avif)(\?.*)?$/i, '.png$2');
-  if (normalized.includes('/image/upload/f_')) return normalized;
-  return normalized.replace('/image/upload/', '/image/upload/f_png/');
+  const transforms: string[] = [];
+  if (grayscale && !normalized.includes('e_grayscale')) {
+    transforms.push('e_grayscale');
+  }
+  if (!normalized.includes('/image/upload/f_') && !normalized.includes(',f_')) {
+    transforms.push('f_png');
+  }
+  if (transforms.length === 0) return normalized;
+  return normalized.replace('/image/upload/', `/image/upload/${transforms.join(',')}/`);
 }
 
-async function fetchImage(photoPath: any): Promise<Buffer | null> {
+async function fetchImage(photoPath: any, grayscale = false): Promise<Buffer | null> {
   if (!photoPath || typeof photoPath !== 'string') return null;
   const trimmed = photoPath.trim();
   if (!trimmed) return null;
@@ -2200,7 +2286,7 @@ async function fetchImage(photoPath: any): Promise<Buffer | null> {
   }
 
   if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-    const pdfSafeUrl = toPdfFriendlyCloudinaryUrl(trimmed);
+    const pdfSafeUrl = toPdfFriendlyCloudinaryUrl(trimmed, grayscale);
     // Prefer IPv4 first to avoid Node Happy Eyeballs IPv6 ENETUNREACH / premature connect ETIMEDOUT
     let result = await fetchHttpBuffer(pdfSafeUrl, { family: 4, timeoutMs: 15000 });
     if (!result.buffer && pdfSafeUrl !== trimmed) {
