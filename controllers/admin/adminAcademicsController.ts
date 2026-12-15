@@ -364,7 +364,7 @@ export async function createSection(req: Request, res: Response): Promise<Respon
             sectionId: newSection.id,
           },
         })
-        .catch(() => {});
+        .catch(() => { });
     }
 
     return res.status(201).json({ success: true, section: newSection });
@@ -762,17 +762,17 @@ export async function getClassAcademicOverview(req: Request, res: Response): Pro
       assignedTeacherId: sa.teacherId,
       assignedTeacher: sa.teacher
         ? {
-            id: sa.teacher.id,
-            name: sa.teacher.name,
-            email: sa.teacher.email,
-            phone: sa.teacher.phone,
-          }
+          id: sa.teacher.id,
+          name: sa.teacher.name,
+          email: sa.teacher.email,
+          phone: sa.teacher.phone,
+        }
         : null,
       coverageType: sa.teacher
         ? 'SPECIFIC_TEACHER'
         : classTeacherAlloc?.teacher
-        ? 'CLASS_TEACHER_AUTO'
-        : 'UNASSIGNED',
+          ? 'CLASS_TEACHER_AUTO'
+          : 'UNASSIGNED',
       displayTeacherName: sa.teacher?.name || classTeacherAlloc?.teacher?.name || 'Unassigned',
     }));
 
@@ -1200,8 +1200,8 @@ export async function getStudentAttendance(req: Request, res: Response): Promise
       }));
       const filtered = q
         ? students.filter((row) =>
-            [row.name, row.roll, row.registerNo].join(' ').toLowerCase().includes(q as string)
-          )
+          [row.name, row.roll, row.registerNo].join(' ').toLowerCase().includes(q as string)
+        )
         : students;
       const paged = paginateItems(filtered, page, pageSize);
       const attendanceMap: Record<number, { status: string; remark: string | null }> = {};
@@ -1307,8 +1307,8 @@ export async function getStudentAttendance(req: Request, res: Response): Promise
     const attendanceRate = coded > 0 ? Math.round(((presentCount + lateCount) / coded) * 100) : 0;
     const filtered = q
       ? students.filter((row) =>
-          [row.name, row.roll, row.registerNo, row.sectionName].join(' ').toLowerCase().includes(q as string)
-        )
+        [row.name, row.roll, row.registerNo, row.sectionName].join(' ').toLowerCase().includes(q as string)
+      )
       : students;
     const paged = paginateItems(filtered, page, pageSize);
 
@@ -1630,13 +1630,13 @@ export async function getMonthlyAttendanceReport(req: Request, res: Response): P
 
     const streamRows = q
       ? tables.streams.filter((row) =>
-          [row.streamName, row.className, row.sectionName].join(' ').toLowerCase().includes(q)
-        )
+        [row.streamName, row.className, row.sectionName].join(' ').toLowerCase().includes(q)
+      )
       : tables.streams;
     const studentRows = q
       ? tables.students.filter((row) =>
-          [row.name, row.registerNo, row.streamName, row.roll].join(' ').toLowerCase().includes(q)
-        )
+        [row.name, row.registerNo, row.streamName, row.roll].join(' ').toLowerCase().includes(q)
+      )
       : tables.students;
 
     if (exporting) {
@@ -1774,17 +1774,17 @@ export async function getPromotionsClassStudents(req: Request, res: Response): P
     const candidateStudentIds = Array.from(new Set(allClassEnrolls.map((e) => e.studentId)));
     const latestEnrolls = candidateStudentIds.length > 0
       ? await prisma.enroll.findMany({
-          where: {
-            studentId: { in: candidateStudentIds },
-            branchId,
-            isAlumni: 0,
-          },
-          orderBy: [{ sessionId: 'desc' }, { id: 'desc' }],
-          include: {
-            class: { select: { id: true, name: true } },
-            section: { select: { id: true, name: true } },
-          },
-        })
+        where: {
+          studentId: { in: candidateStudentIds },
+          branchId,
+          isAlumni: 0,
+        },
+        orderBy: [{ sessionId: 'desc' }, { id: 'desc' }],
+        include: {
+          class: { select: { id: true, name: true } },
+          section: { select: { id: true, name: true } },
+        },
+      })
       : [];
 
     const latestEnrollByStudent = new Map<number, any>();
@@ -1883,17 +1883,17 @@ export async function batchPromoteStudents(req: Request, res: Response): Promise
     // because onboarding/import endpoints insert explicit IDs into enroll.
     await prisma.$executeRawUnsafe(
       `SELECT setval(pg_get_serial_sequence('enroll', 'id'), COALESCE((SELECT MAX(id) FROM enroll), 1), true)`
-    ).catch(() => {});
+    ).catch(() => { });
     await prisma.$executeRawUnsafe(
       `SELECT setval(pg_get_serial_sequence('promotion_history', 'id'), COALESCE((SELECT MAX(id) FROM promotion_history), 1), true)`
-    ).catch(() => {});
+    ).catch(() => { });
 
     // Ensure target section is allocated to target class
     await prisma.sectionsAllocation.upsert({
       where: { classId_sectionId: { classId: tClassId, sectionId: tSectionId } },
       update: {},
       create: { classId: tClassId, sectionId: tSectionId },
-    }).catch(() => {});
+    }).catch(() => { });
 
     let successCount = 0;
     let failureCount = 0;
@@ -2019,14 +2019,14 @@ export async function batchPromoteStudents(req: Request, res: Response): Promise
             }
           }
 
-          await wipeEvaluationMatrix(tx, { studentId, sessionId: effectiveSessionId }).catch(() => {});
+          await wipeEvaluationMatrix(tx, { studentId, sessionId: effectiveSessionId }).catch(() => { });
           await bindEvaluationMatrix(tx, {
             studentId,
             classId: tClassId,
             sectionId: tSectionId,
             branchId,
             sessionId: effectiveSessionId,
-          }).catch(() => {});
+          }).catch(() => { });
         }, { timeout: 30000, maxWait: 15000 });
 
         successCount++;
@@ -2048,9 +2048,8 @@ export async function batchPromoteStudents(req: Request, res: Response): Promise
 
     return res.json({
       success: true,
-      message: `Batch promotion completed. ${successCount} student(s) ${
-        promotionAction === 'PROMOTE' ? 'promoted' : 'set to repeat'
-      }.${failureCount > 0 ? ` (${failureCount} failed)` : ''}`,
+      message: `Batch promotion completed. ${successCount} student(s) ${promotionAction === 'PROMOTE' ? 'promoted' : 'set to repeat'
+        }.${failureCount > 0 ? ` (${failureCount} failed)` : ''}`,
       processedCount: successCount,
       failedCount: failureCount,
     });
@@ -2953,25 +2952,126 @@ export async function updateClass(req: Request, res: Response): Promise<Response
 
 /**
  * DELETE /api/admin/classes/:id
+ * Safely removes class setup links or requires explicit ?force=true when student/academic data exists.
  */
 export async function deleteClass(req: Request, res: Response): Promise<Response | void> {
   const branchId = req.branchId;
   const classId = Number(req.params.id);
+  const force = String((req.query as any)?.force || (req.body as any)?.force || '').toLowerCase() === 'true';
+
+  if (!Number.isFinite(classId) || classId <= 0) {
+    return res.status(400).json({ success: false, message: 'Invalid class ID.' });
+  }
 
   try {
     const existing = await prisma.class.findFirst({
       where: { id: classId, branchId },
+      select: { id: true, name: true },
     });
 
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Class not found.' });
     }
 
-    await prisma.$transaction([
-      prisma.sectionsAllocation.deleteMany({ where: { classId } }),
-      prisma.subjectAssign.deleteMany({ where: { classId } }),
-      prisma.class.delete({ where: { id: classId } }),
+    const [
+      enrollsCount,
+      marksCount,
+      attendancesCount,
+      attendanceRegistersCount,
+      montessoriCount,
+      subjectCommentsCount,
+      componentScoresCount,
+      homeworksCount,
+      onlineExamsCount,
+      siblingRequestsCount,
+      lessonPlansCount,
+    ] = await Promise.all([
+      prisma.enroll.count({ where: { classId } }),
+      prisma.mark.count({ where: { classId } }),
+      prisma.attendance.count({ where: { classId } }),
+      prisma.attendanceRegister.count({ where: { classId } }),
+      prisma.montessoriAssessment.count({ where: { classId } }),
+      prisma.subjectCommentAssessment.count({ where: { classId } }),
+      prisma.studentComponentScore.count({ where: { classId } }),
+      prisma.homework.count({ where: { classId } }),
+      prisma.onlineExam.count({ where: { classId } }),
+      prisma.parentSiblingRequest.count({ where: { classId } }),
+      prisma.lessonPlan.count({ where: { classId } }),
     ]);
+
+    const attendanceTotal = attendancesCount + attendanceRegistersCount;
+    const assessmentTotal = montessoriCount + subjectCommentsCount + componentScoresCount;
+    const courseworkTotal = homeworksCount + onlineExamsCount;
+    const hasLinkedStudentRecords =
+      enrollsCount > 0 ||
+      marksCount > 0 ||
+      attendanceTotal > 0 ||
+      assessmentTotal > 0 ||
+      courseworkTotal > 0 ||
+      siblingRequestsCount > 0 ||
+      lessonPlansCount > 0;
+
+    if (hasLinkedStudentRecords && !force) {
+      const summaryParts = [
+        enrollsCount > 0 ? `${enrollsCount} student enrollment${enrollsCount === 1 ? '' : 's'}` : null,
+        marksCount > 0 ? `${marksCount} mark record${marksCount === 1 ? '' : 's'}` : null,
+        attendanceTotal > 0 ? `${attendanceTotal} attendance record${attendanceTotal === 1 ? '' : 's'}` : null,
+        assessmentTotal > 0 ? `${assessmentTotal} assessment record${assessmentTotal === 1 ? '' : 's'}` : null,
+        courseworkTotal > 0 ? `${courseworkTotal} homework/exam item${courseworkTotal === 1 ? '' : 's'}` : null,
+        siblingRequestsCount > 0 ? `${siblingRequestsCount} sibling request${siblingRequestsCount === 1 ? '' : 's'}` : null,
+        lessonPlansCount > 0 ? `${lessonPlansCount} lesson plan${lessonPlansCount === 1 ? '' : 's'}` : null,
+      ].filter(Boolean);
+
+      return res.status(409).json({
+        success: false,
+        requiresForce: true,
+        className: existing.name,
+        dependencies: {
+          enrollments: enrollsCount,
+          marks: marksCount,
+          attendances: attendanceTotal,
+          assessments: assessmentTotal,
+          homeworksAndExams: courseworkTotal,
+          siblingRequests: siblingRequestsCount,
+          lessonPlans: lessonPlansCount,
+        },
+        message: `"${existing.name}" currently has ${summaryParts.join(', ')}. Confirm Force Delete to permanently delete this class and clear those class records.`,
+      });
+    }
+
+    await prisma.$transaction(async (tx) => {
+      if (force) {
+        await tx.cbtDistribution.deleteMany({
+          where: { OR: [{ classId }, { onlineExam: { classId } }] },
+        });
+        await tx.onlineExamSubmission.deleteMany({ where: { onlineExam: { classId } } });
+        await tx.onlineExam.deleteMany({ where: { classId } });
+        await tx.homeworkSubmission.deleteMany({ where: { homework: { classId } } });
+        await tx.homework.deleteMany({ where: { classId } });
+        await tx.attendance.deleteMany({ where: { classId } });
+        await tx.attendanceRegister.deleteMany({ where: { classId } });
+        await tx.markScoreCorrection.deleteMany({ where: { mark: { classId } } });
+        await tx.mark.deleteMany({ where: { classId } });
+        await tx.studentComponentScore.deleteMany({ where: { classId } });
+        await tx.subjectCommentAssessment.deleteMany({ where: { classId } });
+        await tx.montessoriAssessment.deleteMany({ where: { classId } });
+        await tx.parentSiblingRequest.deleteMany({ where: { classId } });
+        await tx.lessonPlan.deleteMany({ where: { classId } });
+        await tx.enroll.deleteMany({ where: { classId } });
+      }
+
+      await tx.sectionsAllocation.deleteMany({ where: { classId } });
+      await tx.subjectAssign.deleteMany({ where: { classId } });
+      await tx.teacherAllocation.deleteMany({ where: { classId } });
+      await tx.timetableSlot.deleteMany({ where: { classId } });
+      await tx.examScheduleSlot.deleteMany({ where: { classId } });
+      await tx.classReportCardPublication.deleteMany({ where: { classId } });
+      await tx.cbtDistribution.deleteMany({ where: { classId } });
+      await tx.feeAssignment.deleteMany({ where: { classId } });
+      await tx.questionBank.updateMany({ where: { classId }, data: { classId: null } });
+      await tx.questionGroup.updateMany({ where: { classId }, data: { classId: null } });
+      await tx.class.delete({ where: { id: classId } });
+    });
 
     return res.json({ success: true, message: 'Class deleted successfully.' });
   } catch (error: any) {
