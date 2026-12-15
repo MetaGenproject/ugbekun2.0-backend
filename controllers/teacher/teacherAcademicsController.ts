@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import prisma from '../../lib/prisma';
 import { isSubjectTeacher, isFormTeacher, hasClassAccess, canTeacherAccessSubject, resolveActiveSessionForClass, excludePromotedOutStudents } from '../../lib/teacherAccess';
+import { resolveBranchActiveSessionId } from '../../lib/sessionResolver';
 import { generatePedagogicalLessonPlan } from '../../lib/lessonPlanService';
 import { extractLessonSourceMaterial } from '../../lib/lessonMaterialExtract';
 import { generateStudentAiCommentary, generateBatchClassCommentary } from '../../lib/commentaryService';
@@ -2768,17 +2769,7 @@ export async function takeAttritionAction(req: Request, res: Response): Promise<
 
 async function resolveTeacherSession(branchId?: number, reqSessionId?: number): Promise<number> {
   if (reqSessionId) return Number(reqSessionId);
-  const globalSetting = await prisma.globalSettings.findFirst();
-  if (globalSetting?.sessionId) return globalSetting.sessionId;
-  if (branchId) {
-    const latestEnroll = await prisma.enroll.findFirst({
-      where: { branchId },
-      orderBy: { sessionId: 'desc' },
-      select: { sessionId: true },
-    });
-    if (latestEnroll?.sessionId) return latestEnroll.sessionId;
-  }
-  return 5;
+  return resolveBranchActiveSessionId(prisma, branchId);
 }
 
 /**
@@ -3250,9 +3241,6 @@ export async function autoGenerateStudent(req: Request, res: Response): Promise<
   }
 
   try {
-    const globalSetting = await prisma.globalSettings.findFirst();
-    const sessionId = globalSetting?.sessionId || 6;
-
     // Resolve target branch ID from teacher session, teacher profile, or class
     let targetBranchId = req.branchId;
     if (!targetBranchId && req.teacherId) {
@@ -3269,6 +3257,8 @@ export async function autoGenerateStudent(req: Request, res: Response): Promise<
       });
       if (cls?.branchId) targetBranchId = cls.branchId;
     }
+
+    const sessionId = await resolveBranchActiveSessionId(prisma, targetBranchId);
     if (!targetBranchId) {
       const firstBranch = await prisma.branch.findFirst({
         where: { active: true },
@@ -3484,11 +3474,11 @@ export async function getTeacherMarksEntry(req: Request, res: Response): Promise
       select: { id: true, schoolYear: true },
     });
 
-    const globalSetting = await prisma.globalSettings.findFirst();
-    let activeSession = sessionId ? Number(sessionId) : (globalSetting?.sessionId || schoolYears[0]?.id || 1);
+    const branchActiveSessionId = await resolveBranchActiveSessionId(prisma, branchId || classData.branchId);
+    let activeSession = sessionId ? Number(sessionId) : branchActiveSessionId;
 
-    const matchedSy = schoolYears.find((sy) => sy.id === activeSession) || schoolYears[0];
-    const activeSessionName = matchedSy?.schoolYear
+    let matchedSy = schoolYears.find((sy) => sy.id === activeSession) || schoolYears[0];
+    let activeSessionName = matchedSy?.schoolYear
       ? (matchedSy.schoolYear.toLowerCase().includes('session') ? matchedSy.schoolYear : `${matchedSy.schoolYear} Session`)
       : 'Current Session';
 
@@ -3512,10 +3502,14 @@ export async function getTeacherMarksEntry(req: Request, res: Response): Promise
       orderBy: [{ roll: 'asc' }, { student: { lastName: 'asc' } }],
     });
 
-    if (enrolls.length === 0) {
-      const resolvedSession = await resolveActiveSessionForClass(prisma, branchId, cId);
+    if (enrolls.length === 0 && !sessionId) {
+      const resolvedSession = await resolveActiveSessionForClass(prisma, branchId || classData.branchId, cId);
       if (resolvedSession && resolvedSession !== activeSession) {
         activeSession = resolvedSession;
+        matchedSy = schoolYears.find((sy) => sy.id === activeSession) || matchedSy;
+        activeSessionName = matchedSy?.schoolYear
+          ? (matchedSy.schoolYear.toLowerCase().includes('session') ? matchedSy.schoolYear : `${matchedSy.schoolYear} Session`)
+          : activeSessionName;
         enrollWhere.sessionId = resolvedSession;
         enrolls = await prisma.enroll.findMany({
           where: enrollWhere,
@@ -3530,7 +3524,7 @@ export async function getTeacherMarksEntry(req: Request, res: Response): Promise
       }
     }
 
-    if (enrolls.length === 0) {
+    if (enrolls.length === 0 && !sessionId) {
       enrolls = await prisma.enroll.findMany({
         where: {
           classId: cId,
@@ -3694,7 +3688,7 @@ export async function getTeacherMarksEntry(req: Request, res: Response): Promise
       sessions: schoolYears.map((sy) => ({
         id: sy.id,
         name: sy.schoolYear.toLowerCase().includes('session') ? sy.schoolYear : `${sy.schoolYear} Session`,
-        isCurrent: sy.id === activeSession,
+        isCurrent: sy.id === branchActiveSessionId,
       })),
       students: enrolls.map((e) => {
         const cbtSub = cbtSubmissionMap[e.studentId];
@@ -3772,8 +3766,9 @@ export async function getTeacherSubjectComments(req: Request, res: Response): Pr
       return res.status(404).json({ success: false, message: 'Class not found.' });
     }
 
-    const globalSetting = await prisma.globalSettings.findFirst();
-    let activeSession = sessionId ? Number(sessionId) : globalSetting?.sessionId || 6;
+    const activeSession = sessionId
+      ? Number(sessionId)
+      : await resolveBranchActiveSessionId(prisma, branchId || classData.branchId);
 
     const enrollWhere: any = {
       classId: cId,
@@ -3873,13 +3868,10 @@ export async function saveTeacherSubjectCommentsBatch(req: Request, res: Respons
   }
 
   try {
-    const [classData, globalSetting] = await Promise.all([
-      prisma.class.findFirst({
-        where: { id: cId, ...(branchId ? { branchId } : {}) },
-        select: { id: true, branchId: true },
-      }),
-      sessionId ? Promise.resolve(null) : prisma.globalSettings.findFirst({ select: { sessionId: true } }),
-    ]);
+    const classData = await prisma.class.findFirst({
+      where: { id: cId, ...(branchId ? { branchId } : {}) },
+      select: { id: true, branchId: true },
+    });
     if (!classData) {
       return res.status(404).json({ success: false, message: 'Class not found.' });
     }
@@ -3889,7 +3881,9 @@ export async function saveTeacherSubjectCommentsBatch(req: Request, res: Respons
       return res.status(400).json({ success: false, message: 'Branch ID could not be resolved for class.' });
     }
 
-    const activeSession = sessionId ? Number(sessionId) : globalSetting?.sessionId || 6;
+    const activeSession = sessionId
+      ? Number(sessionId)
+      : await resolveBranchActiveSessionId(prisma, effectiveBranchId);
 
     const items = assessments
       .filter((item: any) => Boolean(item?.studentId))
@@ -4052,10 +4046,7 @@ export async function saveTeacherMarksEntryBatch(req: Request, res: Response): P
   const exId = examId ? Number(examId) : 1;
 
   // Strict Permission Enforcement: Class Teacher or assigned Subject Teacher
-  const [canAccess, globalSetting] = await Promise.all([
-    canTeacherAccessSubject(prisma, req.teacherId, cId, secId, subId, sessionId, req),
-    sessionId ? Promise.resolve(null) : prisma.globalSettings.findFirst({ select: { sessionId: true } }),
-  ]);
+  const canAccess = await canTeacherAccessSubject(prisma, req.teacherId, cId, secId, subId, sessionId, req);
   if (!canAccess) {
     return res.status(403).json({
       success: false,
@@ -4066,7 +4057,7 @@ export async function saveTeacherMarksEntryBatch(req: Request, res: Response): P
   try {
     const activeSession = sessionId
       ? Number(sessionId)
-      : (globalSetting?.sessionId || 1);
+      : await resolveBranchActiveSessionId(prisma, branchId);
     const resolvedExId = await resolveSessionScopedExamId({
       branchId,
       sessionId: activeSession,
@@ -4157,12 +4148,14 @@ export async function getTeacherClassReports(req: Request, res: Response): Promi
   }
 
   try {
-    const sessionId = await resolveTeacherSession(branchId, reqSessionId ? Number(reqSessionId) : undefined);
-
-    const schoolYears = await prisma.schoolYear.findMany({
-      orderBy: { id: 'desc' },
-      select: { id: true, schoolYear: true },
-    });
+    const [branchActiveSessionId, sessionId, schoolYears] = await Promise.all([
+      resolveBranchActiveSessionId(prisma, branchId),
+      resolveTeacherSession(branchId, reqSessionId ? Number(reqSessionId) : undefined),
+      prisma.schoolYear.findMany({
+        orderBy: { id: 'desc' },
+        select: { id: true, schoolYear: true },
+      }),
+    ]);
     const matchedSy = schoolYears.find((sy) => sy.id === sessionId) || schoolYears[0];
     const activeSessionName = matchedSy?.schoolYear
       ? (matchedSy.schoolYear.toLowerCase().includes('session') ? matchedSy.schoolYear : `${matchedSy.schoolYear} Session`)
@@ -4170,7 +4163,7 @@ export async function getTeacherClassReports(req: Request, res: Response): Promi
     const sessions = schoolYears.map((sy) => ({
       id: sy.id,
       name: sy.schoolYear.toLowerCase().includes('session') ? sy.schoolYear : `${sy.schoolYear} Session`,
-      isCurrent: sy.id === sessionId,
+      isCurrent: sy.id === branchActiveSessionId,
     }));
 
     // Fetch Class with sections, evaluationMatrix, and gradingScale

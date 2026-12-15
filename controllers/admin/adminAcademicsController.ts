@@ -20,6 +20,7 @@ import { generatePedagogicalLessonPlan } from '../../lib/lessonPlanService';
 import { extractLessonSourceMaterial } from '../../lib/lessonMaterialExtract';
 import gamificationService from '../../lib/gamificationService';
 import { excludePromotedOutStudents } from '../../lib/teacherAccess';
+import { resolveBranchActiveSessionId } from '../../lib/sessionResolver';
 
 const openai = { chat: { completions: { create: (args: any) => requireDeepseekClient().chat.completions.create({ ...args, model: args.model || getAiModel() }) } } };
 
@@ -438,8 +439,7 @@ export async function getSubjects(req: Request, res: Response): Promise<Response
     });
 
     const querySessionId = req.query.sessionId ? Number(req.query.sessionId) : undefined;
-    const globalSetting = await prisma.globalSettings.findFirst();
-    const sessionId = querySessionId || globalSetting?.sessionId || 6;
+    const sessionId = querySessionId || (await resolveBranchActiveSessionId(prisma, branchId));
 
     let assignments = await prisma.subjectAssign.findMany({
       where: { branchId, ...(sessionId ? { sessionId } : {}) },
@@ -1868,8 +1868,7 @@ export async function batchPromoteStudents(req: Request, res: Response): Promise
         .json({ success: false, message: 'Target Class and Section are required.' });
     }
 
-    const globalSetting = await prisma.globalSettings.findFirst();
-    const defaultSession = globalSetting?.sessionId || 5;
+    const defaultSession = await resolveBranchActiveSessionId(prisma, branchId);
 
     const tClassId = parseInt(targetClassId, 10);
     const tSectionId = parseInt(targetSectionId, 10);

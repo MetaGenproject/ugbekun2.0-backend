@@ -14,6 +14,7 @@ import {
   resolveActiveSessionForClass,
   excludePromotedOutStudents,
 } from '../../lib/teacherAccess';
+import { resolveBranchActiveSessionId } from '../../lib/sessionResolver';
 import { uploadBase64Image } from '../../lib/cloudinary';
 import { getRegisterWithEntries, REGISTER_STATUS } from '../../lib/attendanceRegisterService';
 import { todaySchoolDateKey } from '../../lib/schoolDate';
@@ -62,7 +63,7 @@ export async function saveMediaFile(file: any) {
 
 async function resolveTeacherSession(branchId?: number, reqSessionId?: number): Promise<number> {
   if (reqSessionId) return Number(reqSessionId);
-  return resolveActiveSessionForClass(prisma, branchId, undefined);
+  return resolveBranchActiveSessionId(prisma, branchId);
 }
 
 export function generateJitsiToken({ roomName, user, isModerator }: { roomName: string; user: any; isModerator: boolean }) {
@@ -606,6 +607,7 @@ export async function getRoster(req: Request, res: Response): Promise<Response |
         : null,
     }));
 
+    const branchActiveSessionId = await resolveBranchActiveSessionId(prisma, req.branchId);
     const schoolYears = await prisma.schoolYear.findMany({
       orderBy: { id: 'desc' },
       select: { id: true, schoolYear: true },
@@ -627,7 +629,7 @@ export async function getRoster(req: Request, res: Response): Promise<Response |
       sessions: schoolYears.map((sy) => ({
         id: sy.id,
         name: sy.schoolYear.toLowerCase().includes('session') ? sy.schoolYear : `${sy.schoolYear} Session`,
-        isCurrent: sy.id === activeSessionId,
+        isCurrent: sy.id === branchActiveSessionId,
       })),
     });
   } catch (error) {

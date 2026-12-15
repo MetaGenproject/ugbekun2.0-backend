@@ -2,6 +2,7 @@
  * Dynamic Access Control helpers for Compound Teacher roles (Subject and Form/Class teacher).
  * Follows Ugbekun 2.0 Class Teacher & Subject Teacher Assignment System specification.
  */
+import { resolveBranchActiveSessionId } from './sessionResolver';
 
 /**
  * Checks if the teacher is specifically assigned as a Subject Teacher
@@ -277,40 +278,26 @@ export async function resolveActiveSessionForClass(
   branchId?: number | null,
   classId?: number | null
 ): Promise<number> {
-  const globalSetting = await prisma.globalSettings.findFirst();
-  const globalSession = globalSetting?.sessionId || 5;
-  if (!branchId) return globalSession;
+  const branchActiveSessionId = await resolveBranchActiveSessionId(prisma, branchId);
+  if (!branchId || !classId) return branchActiveSessionId;
 
-  if (classId) {
-    // Count only students whose LATEST active enrollment in this branch is in this class.
-    // Historical enroll rows of students who have since been promoted (e.g. a 2024/25
-    // Reception row for a child now in Nursery 1) must never inflate an old session's
-    // cohort, otherwise the class would resolve to the old session and teachers would
-    // see last year's (promoted-out) children on their register.
-    const cohortCounts = await countCurrentCohortsBySession(prisma, branchId, classId);
-    if (cohortCounts.size > 0) {
-      const ranked = Array.from(cohortCounts.entries())
-        .map(([sId, count]) => ({ sessionId: sId, count }))
-        .sort((a, b) => b.count - a.count || b.sessionId - a.sessionId);
-      const globalCount = cohortCounts.get(globalSession) || 0;
-      if (globalCount > 0 && globalCount >= ranked[0].count) {
-        return globalSession;
-      }
-      return ranked[0].sessionId;
-    }
+  // Count only students whose LATEST active enrollment in this branch is in this class.
+  // Historical enroll rows of students who have since been promoted must never inflate
+  // an old session's cohort, and stray future-dated rows (sessionId > branchActiveSessionId)
+  // must never hijack the branch's configured active session.
+  const cohortCounts = await countCurrentCohortsBySession(prisma, branchId, classId);
+  if ((cohortCounts.get(branchActiveSessionId) || 0) > 0) {
+    return branchActiveSessionId;
   }
 
-  const latest = await prisma.enroll.findFirst({
-    where: {
-      branchId,
-      ...(classId ? { classId } : {}),
-      isAlumni: 0,
-      student: { active: true },
-    },
-    orderBy: { sessionId: 'desc' },
-    select: { sessionId: true },
-  });
-  return latest?.sessionId ?? globalSession;
+  const historical = Array.from(cohortCounts.entries())
+    .filter(([sId, count]) => sId <= branchActiveSessionId && count > 0)
+    .sort((a, b) => b[1] - a[1] || b[0] - a[0]);
+  if (historical.length > 0) {
+    return historical[0][0];
+  }
+
+  return branchActiveSessionId;
 }
 
 /**

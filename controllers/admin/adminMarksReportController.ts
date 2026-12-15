@@ -22,6 +22,7 @@ import {
   consolidateMarksByStudentAndSubject,
 } from '../../lib/markParser';
 import { resolveGradingScale, calculateGradeFromRanges } from '../../lib/gradingService';
+import { resolveBranchActiveSessionId } from '../../lib/sessionResolver';
 import { saveSignatureBase64 } from '../onboarding/onboardingController';
 import { formatWhatsAppNumber } from '../../lib/smsService';
 import {
@@ -107,8 +108,7 @@ export async function getMarksEntry(req: Request, res: Response): Promise<Respon
       })),
     };
 
-    const globalSetting = await prisma.globalSettings.findFirst();
-    let activeSession = sessionId ? Number(sessionId) : globalSetting?.sessionId || 6;
+    let activeSession = sessionId ? Number(sessionId) : await resolveBranchActiveSessionId(prisma, branchId);
 
     const enrollWhere: any = {
       classId: cId,
@@ -370,8 +370,7 @@ export async function getSubjectComments(req: Request, res: Response): Promise<R
       return res.status(404).json({ success: false, message: 'Class not found.' });
     }
 
-    const globalSetting = await prisma.globalSettings.findFirst();
-    let activeSession = sessionId ? Number(sessionId) : globalSetting?.sessionId || 6;
+    let activeSession = sessionId ? Number(sessionId) : await resolveBranchActiveSessionId(prisma, branchId);
 
     const enrollWhere: any = {
       classId: cId,
@@ -459,16 +458,16 @@ export async function saveSubjectCommentsBatch(req: Request, res: Response): Pro
   const parsedTermId = termId ? Number(termId) : 1;
 
   try {
-    const [classData, globalSetting] = await Promise.all([
+    const [classData, resolvedDefaultSession] = await Promise.all([
       prisma.class.findFirst({ where: { id: cId, branchId }, select: { id: true } }),
-      sessionId ? Promise.resolve(null) : prisma.globalSettings.findFirst({ select: { sessionId: true } }),
+      sessionId ? Promise.resolve(null) : resolveBranchActiveSessionId(prisma, branchId),
     ]);
 
     if (!classData) {
       return res.status(404).json({ success: false, message: 'Class not found.' });
     }
 
-    const activeSession = sessionId ? Number(sessionId) : globalSetting?.sessionId || 6;
+    const activeSession = sessionId ? Number(sessionId) : (resolvedDefaultSession || 5);
 
     const items = assessments
       .filter((item: any) => Boolean(item?.studentId))

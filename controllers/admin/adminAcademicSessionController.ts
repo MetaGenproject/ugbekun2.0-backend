@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import prisma from '../../lib/prisma';
+import { resolveBranchActiveSessionId } from '../../lib/sessionResolver';
 
 const DEFAULT_TERMS = ['First Term', 'Second Term', 'Third Term'];
 
@@ -17,29 +18,15 @@ function normalizeTerm(value: unknown) {
   return DEFAULT_TERMS.includes(raw) ? raw : raw;
 }
 
-async function getActiveSessionId() {
-  const globalSetting = await prisma.globalSettings.findFirst();
-  return globalSetting?.sessionId || null;
+async function getActiveSessionId(branchId?: number | null) {
+  return resolveBranchActiveSessionId(prisma, branchId);
 }
 
 async function applyCurrentSession(branchId: number, session: { id: number; schoolYear: string }, term?: string) {
   const currentTerm = term ? normalizeTerm(term) : undefined;
 
-  const globalSetting = await prisma.globalSettings.findFirst();
-  if (globalSetting) {
-    await prisma.globalSettings.update({
-      where: { id: globalSetting.id },
-      data: { sessionId: session.id },
-    });
-  } else {
-    await prisma.globalSettings.create({
-      data: {
-        instituteName: 'Ugbekun',
-        sessionId: session.id,
-      },
-    });
-  }
-
+  // Persist current academic session strictly per branch in SystemSetting so switching
+  // session for one school tenant never overwrites GlobalSettings for other schools.
   await prisma.systemSetting.upsert({
     where: { branchId },
     create: {
@@ -63,7 +50,7 @@ export async function getAcademicSessions(req: Request, res: Response): Promise<
   try {
     const [sessions, activeSessionId, settings] = await Promise.all([
       prisma.schoolYear.findMany({ orderBy: { id: 'desc' } }),
-      getActiveSessionId(),
+      getActiveSessionId(branchId),
       branchId
         ? prisma.systemSetting.findUnique({
             where: { branchId },
