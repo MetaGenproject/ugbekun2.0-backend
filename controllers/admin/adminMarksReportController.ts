@@ -32,6 +32,7 @@ import {
 } from '../../lib/whatsappService';
 import {
   resolveSchoolReportBranding,
+  mergeClassNextTermFeeSetting,
   syncReportCardOnScoreSave,
   bulkSaveMarksBatch,
   bulkSaveSubjectCommentsBatch,
@@ -2514,11 +2515,26 @@ export async function saveReportCardCommentary(req: Request, res: Response): Pro
       resolvedPrincipalSigUrl !== undefined ||
       serializedTeacherSigPayload !== undefined
     ) {
+      let resolvedNextTermFeesToStore: string | undefined = undefined;
+      if (nextTermFees !== undefined) {
+        const existingSettingsForFee = await prisma.systemSetting
+          .findUnique({
+            where: { branchId: branchId! },
+            select: { nextTermFees: true },
+          })
+          .catch(() => null);
+        resolvedNextTermFeesToStore = mergeClassNextTermFeeSetting(
+          existingSettingsForFee?.nextTermFees,
+          Number(classId),
+          String(nextTermFees)
+        );
+      }
+
       await prisma.systemSetting.upsert({
         where: { branchId: branchId! },
         update: {
           ...(resumptionDate !== undefined && { resumptionDate: String(resumptionDate) }),
-          ...(nextTermFees !== undefined && { nextTermFees: String(nextTermFees) }),
+          ...(resolvedNextTermFeesToStore !== undefined && { nextTermFees: resolvedNextTermFeesToStore }),
           ...(principalName !== undefined && { principalName: String(principalName) }),
           ...(resolvedPrincipalSigUrl !== undefined && { principalSignatureUrl: resolvedPrincipalSigUrl }),
           ...(serializedTeacherSigPayload !== undefined && { defaultTeacherSignatureUrl: serializedTeacherSigPayload }),
@@ -2526,7 +2542,7 @@ export async function saveReportCardCommentary(req: Request, res: Response): Pro
         create: {
           branchId: branchId!,
           resumptionDate: resumptionDate ? String(resumptionDate) : null,
-          nextTermFees: nextTermFees ? String(nextTermFees) : null,
+          nextTermFees: resolvedNextTermFeesToStore !== undefined ? (resolvedNextTermFeesToStore || null) : (nextTermFees ? String(nextTermFees) : null),
           principalName: principalName ? String(principalName) : 'The Principal',
           principalSignatureUrl: resolvedPrincipalSigUrl || null,
           defaultTeacherSignatureUrl: serializedTeacherSigPayload || null,

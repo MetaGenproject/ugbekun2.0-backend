@@ -289,6 +289,102 @@ export interface AllocationTeacherCandidate {
 }
 
 /**
+ * Preserves per-class JSON structure in `SystemSetting.nextTermFees` when an admin
+ * saves a single student/class report card preview. Only mutates the targeted
+ * `classId` entry if the fee actually changed; otherwise returns `existingRaw` untouched.
+ */
+export function mergeClassNextTermFeeSetting(
+  existingRaw: string | null | undefined,
+  classId: number | null | undefined,
+  incomingFee: string
+): string {
+  const cleanIncoming = String(incomingFee ?? '').trim();
+  const raw = typeof existingRaw === 'string' ? existingRaw.trim() : '';
+
+  if (!raw.startsWith('{') || !raw.endsWith('}')) {
+    return cleanIncoming;
+  }
+
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return cleanIncoming;
+    }
+
+    const numericClassId = Number(classId);
+    const hasClassId = Number.isFinite(numericClassId) && numericClassId > 0;
+    if (!hasClassId) {
+      return raw;
+    }
+
+    const classKey = String(numericClassId);
+    let currentClassFee = '';
+    if (parsed.byClass && typeof parsed.byClass === 'object' && parsed.byClass[classKey] !== undefined) {
+      currentClassFee = String(parsed.byClass[classKey] ?? '').trim();
+    } else if (Array.isArray(parsed.groups)) {
+      const matched = parsed.groups.find(
+        (g: any) => Array.isArray(g?.classIds) && g.classIds.map(Number).includes(numericClassId)
+      );
+      if (matched?.amount !== undefined) {
+        currentClassFee = String(matched.amount ?? '').trim();
+      }
+    } else if (parsed.classes && typeof parsed.classes === 'object' && parsed.classes[classKey] !== undefined) {
+      currentClassFee = String(parsed.classes[classKey] ?? '').trim();
+    }
+
+    if (!currentClassFee && typeof parsed.default === 'string') {
+      currentClassFee = parsed.default.trim();
+    }
+
+    if (cleanIncoming === currentClassFee) {
+      return raw;
+    }
+
+    const nextByClass: Record<string, string> =
+      parsed.byClass && typeof parsed.byClass === 'object' && !Array.isArray(parsed.byClass)
+        ? { ...parsed.byClass }
+        : {};
+    nextByClass[classKey] = cleanIncoming;
+
+    let nextGroups = Array.isArray(parsed.groups)
+      ? parsed.groups.map((g: any) => ({
+          ...g,
+          classIds: Array.isArray(g?.classIds)
+            ? g.classIds.map(Number).filter((id: number) => id !== numericClassId)
+            : [],
+        }))
+      : parsed.groups;
+
+    if (Array.isArray(nextGroups) && cleanIncoming) {
+      const targetGroup = nextGroups.find(
+        (g: any) => String(g?.amount ?? '').trim() === cleanIncoming
+      );
+      if (targetGroup) {
+        targetGroup.classIds = Array.from(new Set([...targetGroup.classIds, numericClassId]));
+      } else {
+        nextGroups = [
+          ...nextGroups,
+          {
+            id: `group-class-${numericClassId}-${Date.now()}`,
+            name: `Class #${numericClassId} Custom Fee`,
+            amount: cleanIncoming,
+            classIds: [numericClassId],
+          },
+        ];
+      }
+    }
+
+    return JSON.stringify({
+      ...parsed,
+      ...(nextGroups !== undefined ? { groups: nextGroups } : {}),
+      byClass: nextByClass,
+    });
+  } catch {
+    return cleanIncoming;
+  }
+}
+
+/**
  * Deterministically picks the best matching class teacher allocation for a class,
  * preferring active session, matching section, and a teacher profile that has
  * an uploaded signature URL when multiple allocations share the class.

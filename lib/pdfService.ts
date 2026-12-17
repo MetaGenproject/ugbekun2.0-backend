@@ -1333,7 +1333,7 @@ function drawStandardReportCard(doc, params) {
 
   let precompObtained = 0;
   let precompMax = 0;
-  for (const r of reportCard.slice(0, 20)) {
+  for (const r of reportCard) {
     if (!r.absent) {
       const sc = parseFloat(String(r.stageScore ?? r.mark ?? r.totalScore ?? ''));
       if (!isNaN(sc)) {
@@ -1407,20 +1407,19 @@ function drawStandardReportCard(doc, params) {
     colors
   );
 
-  // Dynamic Full-Page A4 Vertical Budgeting (Spans from Y=152 down to Y=812)
-  const maxRows = 20;
-  const itemsToRender = reportCard.slice(0, maxRows);
+  // Render ALL evaluated/assigned subjects (single-page A4 when <= ~32 subjects, clean multi-page flow beyond that)
+  const itemsToRender = reportCard;
   const minDisplayRows = 8;
   const effectiveRowCount = Math.max(itemsToRender.length, minDisplayRows);
 
-  const sectionGap = effectiveRowCount <= 12 ? 9 : effectiveRowCount <= 15 ? 7 : 5;
-  const traitHeaderH = effectiveRowCount <= 14 ? 15.5 : 14;
-  const traitRowH = effectiveRowCount <= 12 ? 17.5 : effectiveRowCount <= 15 ? 15.5 : 14;
-  const traitLegendH = effectiveRowCount <= 14 ? 15.5 : 14;
-  const band4TotalH = 12 + traitHeaderH + 4 * traitRowH + 4 + traitLegendH;
-  const band5ReservedH = effectiveRowCount <= 12 ? 122 : effectiveRowCount <= 15 ? 112 : 104;
+  const baseSectionGap = effectiveRowCount <= 12 ? 9 : effectiveRowCount <= 15 ? 7 : 5;
+  const baseTraitHeaderH = effectiveRowCount <= 14 ? 15.5 : 14;
+  const baseTraitRowH = effectiveRowCount <= 12 ? 17.5 : effectiveRowCount <= 15 ? 15.5 : 14;
+  const baseTraitLegendH = effectiveRowCount <= 14 ? 15.5 : 14;
+  const baseBand4TotalH = 12 + baseTraitHeaderH + 4 * baseTraitRowH + 4 + baseTraitLegendH;
+  const baseBand5ReservedH = effectiveRowCount <= 12 ? 122 : effectiveRowCount <= 15 ? 114 : 112;
 
-  y += sectionGap;
+  y += baseSectionGap;
 
   // 3. Academic Scoreboard Table
   doc.fillColor(primaryColor).font('Helvetica-Bold').fontSize(8.5).text(
@@ -1441,20 +1440,25 @@ function drawStandardReportCard(doc, params) {
   const headerRowH = 16.5;
   const sumRowH = 16;
 
-  // Calculate remaining vertical budget for subject rows so the entire A4 page is filled cleanly
-  const targetBand5StartY = 812 - band5ReservedH;
-  const targetBand3EndY = targetBand5StartY - sectionGap - band4TotalH - sectionGap;
-  const availableForSubjectRows = targetBand3EndY - (y + headerRowH + sumRowH);
-  const rowHeight = Math.min(24.5, Math.max(12.5, availableForSubjectRows / effectiveRowCount));
-  const rowFontSize = rowHeight < 13.5 ? 7 : rowHeight < 16 ? 7.5 : 8;
+  // Determine whether all subjects fit comfortably on 1 A4 page (down to 12.0pt rows, ~32 subjects)
+  const singlePageBand5StartY = 812 - baseBand5ReservedH;
+  const singlePageBand3EndY = singlePageBand5StartY - baseSectionGap - baseBand4TotalH - baseSectionGap;
+  const availableForSubjectRows = singlePageBand3EndY - (y + headerRowH + sumRowH);
+  const minSinglePageRowH = 12.0;
+  const isMultiPage =
+    itemsToRender.length > 0 && availableForSubjectRows / itemsToRender.length < minSinglePageRowH;
 
-  if (isTonerSaver) {
-    doc.rect(24, y, 547, headerRowH).fill('#f1f5f9').stroke('#111827');
-    doc.fillColor('#000000').font('Helvetica-Bold').fontSize(7);
-  } else {
-    doc.rect(24, y, 547, headerRowH).fill(primaryColor);
-    doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7);
-  }
+  const sectionGap = isMultiPage ? 7 : baseSectionGap;
+  const traitHeaderH = isMultiPage ? 15 : baseTraitHeaderH;
+  const traitRowH = isMultiPage ? 16 : baseTraitRowH;
+  const traitLegendH = isMultiPage ? 15 : baseTraitLegendH;
+  const band4TotalH = 12 + traitHeaderH + 4 * traitRowH + 4 + traitLegendH;
+  const band5ReservedH = isMultiPage ? 114 : baseBand5ReservedH;
+
+  const rowHeight = isMultiPage
+    ? 15.5
+    : Math.min(24.5, availableForSubjectRows / effectiveRowCount);
+  const rowFontSize = rowHeight < 13.5 ? 7 : rowHeight < 16 ? 7.5 : 8;
 
   const numCompCols = resolvedComponents.length;
   const codeX = 28;
@@ -1477,34 +1481,116 @@ function drawStandardReportCard(doc, params) {
   const gradeX = classAvgX + classAvgW;
   const remarkX = gradeX + gradeW;
 
-  const hTextY = y + (headerRowH - 7) / 2;
-  doc.text('CODE', codeX, hTextY, { width: codeW, height: 9, lineBreak: false })
-    .text('SUBJECT', subjectX, hTextY, { width: subjectW, height: 9, lineBreak: false });
+  const drawAcademicTableHeaderRow = (headerY: number) => {
+    if (isTonerSaver) {
+      doc.rect(24, headerY, 547, headerRowH).fill('#f1f5f9').stroke('#111827');
+      doc.fillColor('#000000').font('Helvetica-Bold').fontSize(7);
+    } else {
+      doc.rect(24, headerY, 547, headerRowH).fill(primaryColor);
+      doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(7);
+    }
 
-  resolvedComponents.forEach((comp, cIdx) => {
-    const rawHeader = String(comp.label || comp.name || comp.code || comp.key || '').trim();
-    const shortHeader = rawHeader.length <= 10 ? rawHeader.toUpperCase() : String(comp.code || comp.key || rawHeader).toUpperCase();
-    const compHeader = comp.maxMarks ? `${shortHeader}(${comp.maxMarks})` : shortHeader;
-    doc.text(compHeader, firstCompX + cIdx * compW, hTextY, {
-      width: compW - 2,
-      height: 9,
-      align: 'right',
-      lineBreak: false,
+    const hTextY = headerY + (headerRowH - 7) / 2;
+    doc.text('CODE', codeX, hTextY, { width: codeW, height: 9, lineBreak: false })
+      .text('SUBJECT', subjectX, hTextY, { width: subjectW, height: 9, lineBreak: false });
+
+    resolvedComponents.forEach((comp, cIdx) => {
+      const rawHeader = String(comp.label || comp.name || comp.code || comp.key || '').trim();
+      const shortHeader = rawHeader.length <= 10 ? rawHeader.toUpperCase() : String(comp.code || comp.key || rawHeader).toUpperCase();
+      const compHeader = comp.maxMarks ? `${shortHeader}(${comp.maxMarks})` : shortHeader;
+      doc.text(compHeader, firstCompX + cIdx * compW, hTextY, {
+        width: compW - 2,
+        height: 9,
+        align: 'right',
+        lineBreak: false,
+      });
     });
-  });
 
-  const totalHeaderLabel = resolvedMaxTotal > 0 ? `TOTAL(${resolvedMaxTotal})` : 'TOTAL';
-  doc.text(totalHeaderLabel, totalX, hTextY, { width: totalW - 2, height: 9, align: 'right', lineBreak: false })
-    .text('CLASS AVG', classAvgX, hTextY, { width: classAvgW - 2, height: 9, align: 'right', lineBreak: false })
-    .text('GRADE', gradeX, hTextY, { width: gradeW, height: 9, align: 'center', lineBreak: false })
-    .text('REMARK', remarkX, hTextY, { width: remarkW, height: 9, align: 'center', lineBreak: false });
+    const totalHeaderLabel = resolvedMaxTotal > 0 ? `TOTAL(${resolvedMaxTotal})` : 'TOTAL';
+    doc.text(totalHeaderLabel, totalX, hTextY, { width: totalW - 2, height: 9, align: 'right', lineBreak: false })
+      .text('CLASS AVG', classAvgX, hTextY, { width: classAvgW - 2, height: 9, align: 'right', lineBreak: false })
+      .text('GRADE', gradeX, hTextY, { width: gradeW, height: 9, align: 'center', lineBreak: false })
+      .text('REMARK', remarkX, hTextY, { width: remarkW, height: 9, align: 'center', lineBreak: false });
 
-  y += headerRowH;
+    return headerY + headerRowH;
+  };
+
+  let currentPageNumber = 1;
+  const maxPageBodyBottomY = 798;
+
+  const drawContinuationPageFooter = (pageNo: number) => {
+    const footerY = 816;
+    doc.moveTo(24, footerY).lineTo(571, footerY).stroke(lightBorder);
+    doc.fillColor(textMuted).font('Helvetica').fontSize(6.5)
+      .text(
+        `Official A4 Academic Dossier • ${schoolName} • Page ${pageNo} • Continued on next page`,
+        24,
+        footerY + 3,
+        { align: 'center', width: 547, height: 9, lineBreak: false }
+      );
+  };
+
+  const drawContinuationPageHeader = (pageNo: number, includeTableSubheading = true) => {
+    if (isTonerSaver) {
+      doc.rect(24, 16, 547, 26).fill('#ffffff').stroke('#111827');
+      doc.rect(24, 42, 547, 2).fill('#111827');
+    } else {
+      doc.rect(24, 16, 547, 26).fill(primaryColor);
+      doc.rect(24, 42, 547, 2.5).fill(secondaryColor);
+    }
+
+    doc.fillColor(isTonerSaver ? '#0f172a' : '#ffffff').font('Helvetica-Bold').fontSize(9)
+      .text(`${String(schoolName).toUpperCase()} — REPORT CARD CONTINUATION`, 30, 21, {
+        width: 340,
+        height: 11,
+        lineBreak: false,
+        ellipsis: true,
+      });
+    doc.fillColor(isTonerSaver ? '#475569' : '#e2e8f0').font('Helvetica').fontSize(7)
+      .text(
+        `${studentName}${registerNo ? ` (${registerNo})` : ''}  •  ${className} ${sectionName}  •  ${termName} (${sessionName})`,
+        30,
+        32,
+        { width: 390, height: 9, lineBreak: false, ellipsis: true }
+      );
+    doc.fillColor(isTonerSaver ? '#0f172a' : '#ffffff').font('Helvetica-Bold').fontSize(7.5)
+      .text(`PAGE ${pageNo}`, 450, 25, { width: 114, height: 10, align: 'right', lineBreak: false });
+
+    let nextY = 52;
+    if (includeTableSubheading) {
+      doc.fillColor(primaryColor).font('Helvetica-Bold').fontSize(8).text(
+        isProgressSlip
+          ? '1. CONTINUOUS ASSESSMENT PERFORMANCE (CONTINUED)'
+          : '1. COGNITIVE ACADEMIC PERFORMANCE (CONTINUED)',
+        24,
+        nextY,
+        { width: 340, height: 10, lineBreak: false }
+      );
+      doc.fillColor(textMuted).font('Helvetica').fontSize(7).text(
+        `Total Subjects: ${reportCard.length}  •  Max Score / Subject: ${resolvedMaxTotal || 100}`,
+        340,
+        nextY + 0.5,
+        { width: 231, height: 9, align: 'right', lineBreak: false }
+      );
+      nextY += 12;
+    }
+    return nextY;
+  };
+
+  y = drawAcademicTableHeaderRow(y);
 
   let cumulativeObtained = 0;
   let cumulativeMax = 0;
 
   itemsToRender.forEach((row, idx) => {
+    if (isMultiPage && y + rowHeight > maxPageBodyBottomY) {
+      drawContinuationPageFooter(currentPageNumber);
+      doc.addPage();
+      currentPageNumber += 1;
+      y = drawContinuationPageHeader(currentPageNumber, true);
+      y = drawAcademicTableHeaderRow(y);
+    }
+
     if (idx % 2 === 0) {
       doc.rect(24, y, 547, rowHeight).fill(lightBg);
     } else {
@@ -1512,7 +1598,7 @@ function drawStandardReportCard(doc, params) {
     }
     doc.rect(24, y, 547, rowHeight).stroke(lightBorder);
 
-    const textOffsetY = y + Math.max(2.5, (rowHeight - rowFontSize) / 2 - 0.5);
+    const textOffsetY = y + Math.max(2.2, (rowHeight - rowFontSize) / 2 - 0.5);
     const cellTextH = rowFontSize + 2.5;
 
     const totalScore =
@@ -1570,6 +1656,13 @@ function drawStandardReportCard(doc, params) {
     }
   }
 
+  if (isMultiPage && y + sumRowH > maxPageBodyBottomY) {
+    drawContinuationPageFooter(currentPageNumber);
+    doc.addPage();
+    currentPageNumber += 1;
+    y = drawContinuationPageHeader(currentPageNumber, true);
+  }
+
   // Summary / Aggregate Footer Row inside Subject Table
   doc.rect(24, y, 547, sumRowH).fill(summaryBg).stroke(lightBorder);
   const sumTextY = y + (sumRowH - 7.5) / 2;
@@ -1595,6 +1688,13 @@ function drawStandardReportCard(doc, params) {
     );
 
   y += sumRowH + sectionGap;
+
+  if (isMultiPage && y + band4TotalH + sectionGap + band5ReservedH > 812) {
+    drawContinuationPageFooter(currentPageNumber);
+    doc.addPage();
+    currentPageNumber += 1;
+    y = drawContinuationPageHeader(currentPageNumber, false);
+  }
 
   // 4. Psychomotor & Affective 2-Column Assessment Grid + Grading/Trait Legend
   y = drawPsychomotorAndAffectiveGrid(doc, params, y, colors, {
