@@ -152,8 +152,13 @@ app.use((req: Request, _res: Response, next: NextFunction) => {
   next();
 });
 
-// Allow larger JSON payloads for base64-encoded logos
-app.use(express.json({ limit: '25mb' }));
+// Allow larger JSON payloads for base64-encoded logos & preserve rawBody for HMAC webhook verification
+app.use(express.json({
+  limit: '25mb',
+  verify: (req: any, _res, buf) => {
+    req.rawBody = buf.toString('utf8');
+  },
+}));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
 // HTTP Request Logger Middleware (Writes to combined.log & error.log)
@@ -189,6 +194,22 @@ import platformApiRouter from './routes/platformApi';
 import { uploadBase64File } from './lib/cloudinary';
 import { bootstrapPlatformSettings } from './lib/platformRuntime';
 import { autoMigrateGradingTables } from './lib/gradingService';
+import { handleMyEduRideWebhook } from './lib/myedurideBridgeService';
+
+// Public HMAC-SHA256 verified webhook endpoint for MyEduRide Gate Management events
+const myedurideWebhookHandler = async (req: Request, res: Response) => {
+  try {
+    const rawBody = (req as any).rawBody || JSON.stringify(req.body || {});
+    const branchIdHint = req.params.branchId ? parseInt(String(req.params.branchId), 10) : null;
+    const result = await handleMyEduRideWebhook(prisma, rawBody, req.headers, branchIdHint);
+    return res.status(result.status).json(result);
+  } catch (err: any) {
+    logger.error('MYEDURIDE_WEBHOOK', 'Webhook processing failed:', err);
+    return res.status(500).json({ ok: false, message: err?.message || 'Webhook error' });
+  }
+};
+app.post('/api/webhooks/myeduride', myedurideWebhookHandler);
+app.post('/api/webhooks/myeduride/:branchId', myedurideWebhookHandler);
 
 app.use('/api/public/tenant', publicTenantRouter);
 app.use('/api/public', publicTenantRouter);

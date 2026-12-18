@@ -1004,7 +1004,10 @@ export async function testMyEduRideConnectionHandler(req: Request, res: Response
     const testResult = await testMyEduRideConnection({
       apiUrl,
       apiKey,
+      branchId: currentConfig.branchId,
       branchCode: currentConfig.branchCode,
+      schoolName: currentConfig.schoolName,
+      address: currentConfig.address,
     });
 
     return res.json({
