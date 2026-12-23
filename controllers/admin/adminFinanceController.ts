@@ -2,15 +2,47 @@ import { Request, Response } from 'express';
 import prisma from '../../lib/prisma';
 import {
   generateInvoice,
+  assignFeeGroupToClassesAndStudents,
   recordPayment,
+  reverseInvoicePayment,
+  issueFeeRefund,
+  applyFeeAdjustment,
+  voidFeeInvoice,
   getFinancialOverview,
   exportFinancialReportCsv,
   exportFinancialReportPdf,
 } from '../../lib/accountingService';
 import {
+  ACADEMIC_TERMS,
+  AuditActor,
+  classifyFeeIncomeAccountCode,
+  classifyOfficeHeadAccountCode,
+  ensureBranchAccountingSeeded,
+  fromMinor,
+  generateBranchSequenceRef,
+  getTermLabel,
+  parseTermId,
+  postJournalEntry,
+  recordFinanceAudit,
+  resolveFinancialAccountForMethod,
+  reverseJournalEntry,
+  syncLegacyFinanceToLedger,
+  toMinor,
+} from '../../lib/ledgerService';
+import { resolveBranchActiveSessionId } from '../../lib/sessionResolver';
+import {
   generateSingleInvoicePdf,
   generateBatchClassInvoicesPdf,
 } from '../../lib/pdfService';
+
+function getActor(req: Request): AuditActor {
+  return {
+    id: req.userId ? Number(req.userId) : null,
+    name: (req.user as any)?.username || (req.user as any)?.name || (req.userId ? `User #${req.userId}` : 'Admin'),
+    role: req.userRole ? Number(req.userRole) : null,
+    ipAddress: req.ip || (req.headers['x-forwarded-for'] as string) || null,
+  };
+}
 
 function parseJsonIdList(raw: unknown): number[] {
   let values: unknown[] = [];
@@ -31,27 +63,11 @@ export async function resolveFinanceSession(branchId?: number, requestedSessionI
   if (requestedSessionId && !isNaN(Number(requestedSessionId)) && Number(requestedSessionId) > 0) {
     return Number(requestedSessionId);
   }
-  const globalSetting = await prisma.globalSettings.findFirst();
-  const defaultSessionId = globalSetting?.sessionId || 5;
   if (branchId) {
-    const count = await prisma.invoice.count({ where: { sessionId: defaultSessionId, branchId } });
-    if (count > 0) return defaultSessionId;
-
-    const latestWithInvoices = await prisma.invoice.findFirst({
-      where: { branchId },
-      orderBy: { sessionId: 'desc' },
-      select: { sessionId: true },
-    });
-    if (latestWithInvoices?.sessionId) return latestWithInvoices.sessionId;
-
-    const latestWithEnrolls = await prisma.enroll.findFirst({
-      where: { branchId },
-      orderBy: { sessionId: 'desc' },
-      select: { sessionId: true },
-    });
-    if (latestWithEnrolls?.sessionId) return latestWithEnrolls.sessionId;
+    return resolveBranchActiveSessionId(prisma, branchId);
   }
-  return defaultSessionId;
+  const globalSetting = await prisma.globalSettings.findFirst();
+  return globalSetting?.sessionId || 5;
 }
 
 export async function getAvailableFinanceSessions() {
@@ -176,17 +192,26 @@ async function syncFeeGroupClassAssignments(args: {
  * GET /api/admin/finances/overview
  */
 export async function getFinanceOverview(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
 
   try {
+    await ensureBranchAccountingSeeded(prisma, branchId);
     const sessionId = await resolveFinanceSession(branchId, req.query?.sessionId);
+    const termId = parseTermId(req.query?.termId ?? req.query?.term);
 
-    const [data, sessions] = await Promise.all([
+    const [data, sessions, legacyMissingFeesCount, legacyMissingInvoicesCount] = await Promise.all([
       getFinancialOverview(prisma, {
         branchId,
-        sessionId,
+        sessionId: req.query?.sessionId === 'all' ? undefined : sessionId,
+        termId,
       }),
       getAvailableFinanceSessions(),
+      prisma.feeType.count({
+        where: { branchId, active: true, OR: [{ sessionId: null }, { termId: null }] },
+      }),
+      prisma.invoice.count({
+        where: { branchId, status: { not: 'voided' }, termId: null },
+      }),
     ]);
 
     const activeSchoolYear = sessions.find((s) => s.id === sessionId);
@@ -196,8 +221,11 @@ export async function getFinanceOverview(req: Request, res: Response): Promise<R
       data: {
         ...data,
         sessionId,
+        termId,
+        terms: ACADEMIC_TERMS,
         sessionName: activeSchoolYear?.schoolYear || 'Academic Session',
         sessions,
+        legacyReviewCount: legacyMissingFeesCount + legacyMissingInvoicesCount,
       },
     });
   } catch (error) {
@@ -210,17 +238,47 @@ export async function getFinanceOverview(req: Request, res: Response): Promise<R
  * GET /api/admin/finances/fee-types
  */
 export async function getFeeTypes(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
 
   try {
-    const feeTypes = await prisma.feeType.findMany({
-      where: { branchId, active: true },
-      orderBy: { name: 'asc' },
-    });
+    await ensureBranchAccountingSeeded(prisma, branchId);
+    const querySessionId = req.query?.sessionId;
+    const queryTermId = parseTermId(req.query?.termId ?? req.query?.term);
+    const includeUnassigned = String(req.query?.includeUnassigned || 'true') !== 'false';
+
+    const where: any = { branchId, active: true };
+    if (querySessionId && querySessionId !== 'all') {
+      const sId = Number(querySessionId);
+      if (Number.isInteger(sId) && sId > 0) {
+        where.AND = where.AND || [];
+        where.AND.push(includeUnassigned ? { OR: [{ sessionId: sId }, { sessionId: null }] } : { sessionId: sId });
+      }
+    }
+    if (queryTermId) {
+      where.AND = where.AND || [];
+      where.AND.push(includeUnassigned ? { OR: [{ termId: queryTermId }, { termId: null }] } : { termId: queryTermId });
+    }
+
+    const [feeTypes, sessions] = await Promise.all([
+      prisma.feeType.findMany({
+        where,
+        orderBy: [{ sessionId: 'desc' }, { termId: 'asc' }, { name: 'asc' }],
+      }),
+      getAvailableFinanceSessions(),
+    ]);
+    const sessionMap = new Map(sessions.map((s) => [s.id, s.schoolYear]));
 
     return res.json({
       success: true,
-      data: feeTypes,
+      terms: ACADEMIC_TERMS,
+      sessions,
+      data: feeTypes.map((ft) => ({
+        ...ft,
+        amount: Number(ft.amount),
+        sessionName: ft.sessionId ? sessionMap.get(ft.sessionId) || `Session #${ft.sessionId}` : null,
+        termLabel: ft.termId ? getTermLabel(ft.termId) : null,
+        missingTermOrSession: !ft.sessionId || !ft.termId,
+      })),
     });
   } catch (error) {
     console.error('[ADMIN] Get fee types error:', error);
@@ -232,43 +290,80 @@ export async function getFeeTypes(req: Request, res: Response): Promise<Response
  * POST /api/admin/finances/fee-types
  */
 export async function createFeeType(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
 
   try {
-    const { name, code, amount, frequency = 'per_term' } = req.body;
-    if (!name || !code || !amount) {
+    await ensureBranchAccountingSeeded(prisma, branchId);
+    const {
+      name,
+      code,
+      amount,
+      frequency = 'per_term',
+      sessionId,
+      termId,
+      termLabel,
+      incomeAccountId,
+      isThirdPartyTrust = false,
+    } = req.body;
+
+    if (!name || !code || amount === undefined || amount === null || amount === '') {
       return res.status(400).json({ success: false, message: 'Name, unique Code, and Amount are required.' });
     }
+    const parsedSessionId = Number(sessionId);
+    const parsedTermId = parseTermId(termId ?? termLabel);
+    if (!Number.isInteger(parsedSessionId) || parsedSessionId <= 0 || !parsedTermId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Academic Session and Term (First Term, Second Term, or Third Term) are mandatory when creating a fee.',
+      });
+    }
 
-    const cleanCode = code.trim().toUpperCase();
-
+    const cleanCode = String(code).trim().toUpperCase();
     const existing = await prisma.feeType.findUnique({
-      where: {
-        branchId_code: {
-          branchId: branchId!,
-          code: cleanCode,
-        },
-      },
+      where: { branchId_code: { branchId, code: cleanCode } },
     });
-
     if (existing) {
       return res.status(400).json({ success: false, message: `Fee code '${cleanCode}' is already registered.` });
     }
 
+    let resolvedIncomeAccId: number | null = incomeAccountId ? Number(incomeAccountId) : null;
+    if (resolvedIncomeAccId) {
+      const acc = await prisma.chartOfAccount.findFirst({ where: { id: resolvedIncomeAccId, branchId } });
+      if (!acc) return res.status(400).json({ success: false, message: 'Selected income/liability account not found for this school.' });
+    } else {
+      const autoCode = classifyFeeIncomeAccountCode(name, Boolean(isThirdPartyTrust));
+      const acc = await prisma.chartOfAccount.findUnique({ where: { branchId_code: { branchId, code: autoCode } } });
+      resolvedIncomeAccId = acc?.id || null;
+    }
+
     const feeType = await prisma.feeType.create({
       data: {
-        name,
+        name: String(name).trim(),
         code: cleanCode,
-        amount: parseFloat(amount),
+        amount: fromMinor(toMinor(amount)),
         frequency,
+        sessionId: parsedSessionId,
+        termId: parsedTermId,
+        incomeAccountId: resolvedIncomeAccId,
+        isThirdPartyTrust: Boolean(isThirdPartyTrust),
         branchId,
       },
     });
 
+    await recordFinanceAudit(prisma, {
+      branchId,
+      actor: getActor(req),
+      action: 'FEE_TYPE_CREATED',
+      entityType: 'FeeType',
+      entityId: feeType.id,
+      reference: feeType.code,
+      metadata: { name: feeType.name, amount: Number(feeType.amount), sessionId: parsedSessionId, termId: parsedTermId },
+    });
+
     return res.status(201).json({
       success: true,
-      message: 'Fee type created successfully.',
-      data: feeType,
+      message: `Fee type '${feeType.name}' created for ${getTermLabel(parsedTermId)}.`,
+      data: { ...feeType, amount: Number(feeType.amount), termLabel: getTermLabel(parsedTermId) },
     });
   } catch (error) {
     console.error('[ADMIN] Create fee type error:', error);
@@ -280,10 +375,11 @@ export async function createFeeType(req: Request, res: Response): Promise<Respon
  * POST /api/admin/finances/fee-types/bulk
  */
 export async function bulkCreateFeeTypes(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
 
   try {
-    const { feeTypes } = req.body;
+    await ensureBranchAccountingSeeded(prisma, branchId);
+    const { feeTypes, sessionId: defaultSessionId, termId: defaultTermId, termLabel: defaultTermLabel } = req.body;
     if (!feeTypes || !Array.isArray(feeTypes) || feeTypes.length === 0) {
       return res.status(400).json({ success: false, message: 'Fee categories array is required.' });
     }
@@ -292,38 +388,58 @@ export async function bulkCreateFeeTypes(req: Request, res: Response): Promise<R
     const skipped: any[] = [];
 
     for (const item of feeTypes) {
-      const { name, code, amount, frequency = 'per_term' } = item;
-      if (!name || !code || amount === undefined) {
+      const { name, code, amount, frequency = 'per_term', incomeAccountId, isThirdPartyTrust = false } = item;
+      const itemSessionId = Number(item.sessionId ?? defaultSessionId);
+      const itemTermId = parseTermId(item.termId ?? item.termLabel ?? defaultTermId ?? defaultTermLabel);
+
+      if (!name || !code || amount === undefined || amount === '') {
         skipped.push({ name: name || 'Unknown', reason: 'Missing name, code, or amount' });
         continue;
       }
+      if (!Number.isInteger(itemSessionId) || itemSessionId <= 0 || !itemTermId) {
+        skipped.push({ name, code, reason: 'Academic Session and Term (1, 2, or 3) are mandatory' });
+        continue;
+      }
 
-      const cleanCode = code.trim().toUpperCase();
-
+      const cleanCode = String(code).trim().toUpperCase();
       const existing = await prisma.feeType.findUnique({
-        where: {
-          branchId_code: {
-            branchId: branchId!,
-            code: cleanCode,
-          },
-        },
+        where: { branchId_code: { branchId, code: cleanCode } },
       });
-
       if (existing) {
         skipped.push({ name, code: cleanCode, reason: 'Duplicate unique code' });
         continue;
       }
 
+      let resolvedIncomeAccId: number | null = incomeAccountId ? Number(incomeAccountId) : null;
+      if (!resolvedIncomeAccId) {
+        const autoCode = classifyFeeIncomeAccountCode(name, Boolean(isThirdPartyTrust));
+        const acc = await prisma.chartOfAccount.findUnique({ where: { branchId_code: { branchId, code: autoCode } } });
+        resolvedIncomeAccId = acc?.id || null;
+      }
+
       const newFee = await prisma.feeType.create({
         data: {
-          name,
+          name: String(name).trim(),
           code: cleanCode,
-          amount: parseFloat(amount),
+          amount: fromMinor(toMinor(amount)),
           frequency,
+          sessionId: itemSessionId,
+          termId: itemTermId,
+          incomeAccountId: resolvedIncomeAccId,
+          isThirdPartyTrust: Boolean(isThirdPartyTrust),
           branchId,
         },
       });
-      created.push(newFee);
+      created.push({ ...newFee, amount: Number(newFee.amount), termLabel: getTermLabel(itemTermId) });
+    }
+
+    if (created.length === 0 && skipped.length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: skipped[0].reason || 'No fee types could be created. Academic Session and Term are mandatory.',
+        created,
+        skipped,
+      });
     }
 
     return res.status(201).json({
@@ -346,7 +462,7 @@ export async function updateFeeType(req: Request, res: Response): Promise<Respon
   const id = Number(req.params.id);
 
   try {
-    const { name, code, amount, frequency, active } = req.body;
+    const { name, code, amount, frequency, active, sessionId, termId, termLabel, incomeAccountId, isThirdPartyTrust } = req.body;
     const existing = await prisma.feeType.findFirst({
       where: { id, branchId },
     });
@@ -370,14 +486,21 @@ export async function updateFeeType(req: Request, res: Response): Promise<Respon
       }
     }
 
+    const parsedTermId = termId !== undefined || termLabel !== undefined ? parseTermId(termId ?? termLabel) : undefined;
+    const parsedSessionId = sessionId !== undefined && sessionId !== '' ? Number(sessionId) : undefined;
+
     const updated = await prisma.feeType.update({
       where: { id },
       data: {
         ...(name && { name: String(name).trim() }),
         ...(code && { code: cleanCode }),
-        ...(amount !== undefined && { amount: parseFloat(amount) }),
+        ...(amount !== undefined && { amount: fromMinor(toMinor(amount)) }),
         ...(frequency && { frequency }),
         ...(active !== undefined && { active: Boolean(active) }),
+        ...(parsedSessionId && Number.isInteger(parsedSessionId) ? { sessionId: parsedSessionId } : {}),
+        ...(parsedTermId ? { termId: parsedTermId } : {}),
+        ...(incomeAccountId !== undefined ? { incomeAccountId: incomeAccountId ? Number(incomeAccountId) : null } : {}),
+        ...(isThirdPartyTrust !== undefined ? { isThirdPartyTrust: Boolean(isThirdPartyTrust) } : {}),
       },
     });
 
@@ -448,21 +571,28 @@ export async function deleteFeeType(req: Request, res: Response): Promise<Respon
  * GET /api/admin/finances/fee-assignments
  */
 export async function getFeeAssignments(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
 
   try {
     const sessionId = await resolveFinanceSession(branchId, req.query?.sessionId);
+    const termId = parseTermId(req.query?.termId ?? req.query?.term);
+    const classId = req.query?.classId ? Number(req.query.classId) : undefined;
+    const feeGroupId = req.query?.feeGroupId ? Number(req.query.feeGroupId) : undefined;
+
+    const where: any = { branchId, active: true };
+    if (req.query?.sessionId !== 'all') where.sessionId = sessionId;
+    if (termId) where.termId = termId;
+    if (classId && Number.isInteger(classId)) where.classId = classId;
+    if (feeGroupId && Number.isInteger(feeGroupId)) where.feeGroupId = feeGroupId;
 
     const [assignments, sessions] = await Promise.all([
       prisma.feeAssignment.findMany({
-        where: {
-          branchId,
-          sessionId,
-        },
+        where,
         include: {
           feeType: true,
           class: { select: { id: true, name: true } },
         },
+        orderBy: [{ sessionId: 'desc' }, { termId: 'asc' }, { id: 'asc' }],
       }),
       getAvailableFinanceSessions(),
     ]);
@@ -472,9 +602,15 @@ export async function getFeeAssignments(req: Request, res: Response): Promise<Re
     return res.json({
       success: true,
       sessionId,
+      termId,
+      terms: ACADEMIC_TERMS,
       sessionName: activeSchoolYear?.schoolYear || 'Academic Session',
       sessions,
-      data: assignments,
+      data: assignments.map((a) => ({
+        ...a,
+        termLabel: a.termId ? getTermLabel(a.termId) : null,
+        missingTermOrSession: !a.sessionId || !a.termId,
+      })),
     });
   } catch (error) {
     console.error('[ADMIN] Get fee assignments error:', error);
@@ -484,52 +620,58 @@ export async function getFeeAssignments(req: Request, res: Response): Promise<Re
 
 /**
  * POST /api/admin/finances/fee-assignments
+ * Saves class fee allocations for a session & term and immediately generates/syncs student payables.
  */
 export async function saveFeeAssignments(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
 
   try {
-    const { classId, allocations, sessionId: bodySessionId } = req.body;
+    const { classId, allocations, sessionId: bodySessionId, termId: bodyTermId, termLabel: bodyTermLabel, dueDate } = req.body;
     if (!classId) {
       return res.status(400).json({ success: false, message: 'Class ID is required.' });
     }
 
     const parsedClassId = parseInt(classId, 10);
     const sessionId = await resolveFinanceSession(branchId, bodySessionId);
-
-    await prisma.$transaction(async (tx) => {
-      await tx.feeAssignment.deleteMany({
-        where: {
-          branchId,
-          classId: parsedClassId,
-          sessionId,
-        },
+    const termId = parseTermId(bodyTermId ?? bodyTermLabel);
+    if (!termId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Academic Term (First Term, Second Term, or Third Term) is required for class fee assignment.',
       });
+    }
 
-      if (allocations && Array.isArray(allocations)) {
-        const createData = allocations.map((alloc: any) => ({
-          feeTypeId: parseInt(alloc.feeTypeId, 10),
-          isOptional: !!alloc.isOptional,
-          classId: parsedClassId,
-          branchId: branchId!,
-          sessionId,
-        }));
+    const nextFeeTypeIds = Array.isArray(allocations)
+      ? [...new Set(allocations.map((a: any) => parseInt(a.feeTypeId ?? a, 10)).filter((id) => Number.isInteger(id) && id > 0))]
+      : [];
 
-        if (createData.length > 0) {
-          await tx.feeAssignment.createMany({
-            data: createData,
-          });
-        }
-      }
+    const existingActive = await prisma.feeAssignment.findMany({
+      where: { branchId, classId: parsedClassId, sessionId, termId, active: true },
+      select: { feeTypeId: true },
+    });
+    const previousFeeTypeIds = existingActive.map((r) => r.feeTypeId);
+
+    const syncResult = await assignFeeGroupToClassesAndStudents(prisma, {
+      branchId,
+      feeGroupId: null,
+      sessionId,
+      termId,
+      feeTypeIds: nextFeeTypeIds,
+      nextClassIds: [parsedClassId],
+      previousClassIds: [parsedClassId],
+      previousFeeTypeIds,
+      dueDate: dueDate || null,
+      actor: getActor(req),
     });
 
     return res.json({
       success: true,
-      message: 'Class fee allocations updated successfully.',
+      message: `Class fee allocations saved for ${getTermLabel(termId)}. Synced ${syncResult.studentsFound} student(s): ${syncResult.invoicesCreated} created, ${syncResult.invoicesUpdated} updated, ${syncResult.duplicatesSkipped} already up to date.`,
+      data: syncResult,
     });
-  } catch (error) {
+  } catch (error: any) {
     console.error('[ADMIN] Save fee assignments error:', error);
-    return res.status(500).json({ success: false, message: 'Failed to save fee allocations.' });
+    return res.status(500).json({ success: false, message: error.message || 'Failed to save fee allocations.' });
   }
 }
 
@@ -752,49 +894,48 @@ export async function generateBatchInvoices(req: Request, res: Response): Promis
     }
 
     let createdCount = 0;
+    let updatedCount = 0;
     let skippedCount = 0;
     let totalInvoicedSum = 0;
     const createdInvoices: any[] = [];
+    const resolvedTermId = parseTermId(req.body?.termId ?? term) || 1;
+    const normalizedTermLabel = getTermLabel(resolvedTermId);
 
     for (const sId of targetStudentIds) {
       try {
-        const existing = await prisma.invoice.findFirst({
-          where: {
-            studentId: sId,
-            termLabel: term,
-            sessionId,
-            branchId,
-          },
-        });
-
-        if (existing) {
-          if (!overwriteExisting) {
-            skippedCount++;
-            continue;
-          } else {
-            await prisma.invoiceItem.deleteMany({ where: { invoiceId: existing.id } });
-            await prisma.payment.deleteMany({ where: { invoiceId: existing.id } });
-            await prisma.invoice.delete({ where: { id: existing.id } });
-          }
-        }
-
-        const invoice = await generateInvoice(prisma, {
+        const result = await generateInvoice(prisma, {
           studentId: sId,
-          termLabel: term,
+          termId: resolvedTermId,
+          termLabel: normalizedTermLabel,
           feeTypeIds: targetFeeTypeIds,
-          branchId,
+          branchId: branchId!,
           sessionId,
+          classId: parsedClassId,
           dueDate: dueDate || null,
+          actor: getActor(req),
         });
 
-        createdCount++;
-        totalInvoicedSum += parseFloat(invoice.totalAmount.toString());
-        createdInvoices.push({
-          id: invoice.id,
-          invoiceNo: invoice.invoiceNo,
-          studentId: sId,
-          totalAmount: parseFloat(invoice.totalAmount.toString()),
-        });
+        if (result.created) {
+          createdCount++;
+          totalInvoicedSum += Number(result.invoice.totalAmount || 0);
+          createdInvoices.push({
+            id: result.invoice.id,
+            invoiceNo: result.invoice.invoiceNo,
+            studentId: sId,
+            totalAmount: Number(result.invoice.totalAmount || 0),
+          });
+        } else if (result.updated) {
+          updatedCount++;
+          totalInvoicedSum += Number(result.invoice.totalAmount || 0);
+          createdInvoices.push({
+            id: result.invoice.id,
+            invoiceNo: result.invoice.invoiceNo,
+            studentId: sId,
+            totalAmount: Number(result.invoice.totalAmount || 0),
+          });
+        } else {
+          skippedCount++;
+        }
       } catch (err) {
         console.error(`[ADMIN INVOICES] Error generating invoice for student ${sId}:`, err);
         skippedCount++;
@@ -803,8 +944,9 @@ export async function generateBatchInvoices(req: Request, res: Response): Promis
 
     return res.status(201).json({
       success: true,
-      message: `Batch invoicing complete! Generated ${createdCount} invoice(s) (Total: ₦${totalInvoicedSum.toLocaleString()}), skipped ${skippedCount}.`,
+      message: `Batch invoicing complete! Created ${createdCount}, updated ${updatedCount} existing invoice(s) without duplicating fees or altering payments, skipped ${skippedCount}.`,
       createdCount,
+      updatedCount,
       skippedCount,
       totalInvoiced: totalInvoicedSum,
       invoices: createdInvoices,
@@ -1049,12 +1191,13 @@ export async function getInvoices(req: Request, res: Response): Promise<Response
   const branchId = req.branchId;
 
   try {
-    const { status, search, classId, sectionId, termLabel, sessionId: querySessionId, page = 1, limit = 50 } = (req.query || {}) as any;
+    const { status, search, classId, sectionId, termLabel, termId: queryTermId, feeGroupId, sessionId: querySessionId, page = 1, limit = 50 } = (req.query || {}) as any;
     const p = parseInt(page as string, 10);
     const l = parseInt(limit as string, 10);
     const skip = (p - 1) * l;
 
     const sessionId = await resolveFinanceSession(branchId, querySessionId);
+    const resolvedTermId = parseTermId(queryTermId ?? termLabel);
 
     const where: any = {
       branchId,
@@ -1064,8 +1207,25 @@ export async function getInvoices(req: Request, res: Response): Promise<Response
       where.sessionId = sessionId;
     }
 
-    if (status && status !== 'all') where.status = status;
-    if (termLabel && termLabel !== 'all') where.termLabel = termLabel;
+    if (status && status !== 'all') {
+      where.status = status;
+    } else {
+      where.status = { not: 'voided' };
+    }
+    if (resolvedTermId) {
+      where.OR = [
+        { termId: resolvedTermId },
+        { termId: null, termLabel: getTermLabel(resolvedTermId) },
+      ];
+    } else if (termLabel && termLabel !== 'all') {
+      where.termLabel = termLabel;
+    }
+    if (feeGroupId && feeGroupId !== 'all') {
+      const parsedGroupId = Number(feeGroupId);
+      if (Number.isInteger(parsedGroupId) && parsedGroupId > 0) {
+        where.feeGroupId = parsedGroupId;
+      }
+    }
 
     if (classId) {
       const parsedClassId = parseInt(classId, 10);
@@ -1082,18 +1242,21 @@ export async function getInvoices(req: Request, res: Response): Promise<Response
     }
 
     if (search) {
-      where.OR = [
-        { invoiceNo: { contains: search, mode: 'insensitive' } },
-        {
-          student: {
-            OR: [
-              { firstName: { contains: search, mode: 'insensitive' } },
-              { lastName: { contains: search, mode: 'insensitive' } },
-              { registerNo: { contains: search, mode: 'insensitive' } },
-            ],
+      where.AND = where.AND || [];
+      where.AND.push({
+        OR: [
+          { invoiceNo: { contains: search, mode: 'insensitive' } },
+          {
+            student: {
+              OR: [
+                { firstName: { contains: search, mode: 'insensitive' } },
+                { lastName: { contains: search, mode: 'insensitive' } },
+                { registerNo: { contains: search, mode: 'insensitive' } },
+              ],
+            },
           },
-        },
-      ];
+        ],
+      });
     }
 
     const [invoices, total, sessions] = await Promise.all([
@@ -1135,13 +1298,21 @@ export async function getInvoices(req: Request, res: Response): Promise<Response
       return {
         id: inv.id,
         invoiceNo: inv.invoiceNo,
-        termLabel: inv.termLabel,
+        sessionId: inv.sessionId,
+        termId: inv.termId ?? parseTermId(inv.termLabel),
+        termLabel: inv.termLabel || getTermLabel(inv.termId),
+        feeGroupId: inv.feeGroupId,
+        classId: inv.classId || enroll?.class?.id || null,
         totalAmount: parseFloat(inv.totalAmount.toString()),
         paidAmount: parseFloat(inv.paidAmount.toString()),
+        discountAmount: parseFloat((inv.discountAmount || 0).toString()),
+        waivedAmount: parseFloat((inv.waivedAmount || 0).toString()),
+        refundedAmount: parseFloat((inv.refundedAmount || 0).toString()),
         balanceAmount: parseFloat(inv.balanceAmount.toString()),
         status: inv.status,
         dueDate: inv.dueDate,
         issuedAt: inv.issuedAt,
+        missingTermOrSession: !inv.sessionId || !inv.termId,
         student: inv.student
           ? {
               id: inv.student.id,
@@ -1159,16 +1330,20 @@ export async function getInvoices(req: Request, res: Response): Promise<Response
               className: 'Classroom',
               sectionName: '',
             },
-        items: inv.items.map((it) => ({
-          id: it.id,
-          description: it.description,
-          amount: parseFloat(it.amount.toString()),
-        })),
+        items: inv.items
+          .filter((it: any) => it.active !== false)
+          .map((it) => ({
+            id: it.id,
+            feeTypeId: it.feeTypeId,
+            description: it.description,
+            amount: parseFloat(it.amount.toString()),
+          })),
         payments: inv.payments.map((pm) => ({
           id: pm.id,
           amount: parseFloat(pm.amount.toString()),
           method: pm.method,
           reference: pm.reference,
+          status: pm.status || 'SUCCESSFUL',
           paidAt: pm.paidAt,
         })),
       };
@@ -1197,29 +1372,41 @@ export async function getInvoices(req: Request, res: Response): Promise<Response
  * POST /api/admin/finances/invoices
  */
 export async function createInvoice(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
 
   try {
-    const { studentId, termLabel, feeTypeIds, dueDate, sessionId: bodySessionId } = req.body;
+    const { studentId, termId, termLabel, feeTypeIds, dueDate, sessionId: bodySessionId, classId, feeGroupId } = req.body;
     if (!studentId || !Array.isArray(feeTypeIds) || feeTypeIds.length === 0) {
       return res.status(400).json({ success: false, message: 'Student ID and at least one Fee Type selection are required.' });
     }
 
     const sessionId = await resolveFinanceSession(branchId, bodySessionId);
+    const resolvedTermId = parseTermId(termId ?? termLabel);
+    if (!resolvedTermId) {
+      return res.status(400).json({ success: false, message: 'Academic Term (First Term, Second Term, or Third Term) is required.' });
+    }
 
-    const invoice = await generateInvoice(prisma, {
+    const result = await generateInvoice(prisma, {
       studentId: parseInt(studentId, 10),
-      termLabel: termLabel || 'First Term',
+      termId: resolvedTermId,
+      termLabel: getTermLabel(resolvedTermId),
       feeTypeIds: feeTypeIds.map((id: any) => parseInt(id, 10)),
       branchId,
       sessionId,
+      classId: classId ? Number(classId) : null,
+      feeGroupId: feeGroupId ? Number(feeGroupId) : null,
       dueDate,
+      actor: getActor(req),
     });
 
     return res.status(201).json({
       success: true,
-      message: 'Invoice generated successfully.',
-      invoice,
+      message: result.duplicateSkipped
+        ? 'All selected fees are already billed on this student invoice.'
+        : result.updated
+          ? `Added ${result.itemsAdded} fee item(s) to existing ${getTermLabel(resolvedTermId)} invoice.`
+          : 'Invoice generated successfully.',
+      invoice: result.invoice,
     });
   } catch (error: any) {
     console.error('[ADMIN] Generate invoice error:', error);
@@ -1231,22 +1418,38 @@ export async function createInvoice(req: Request, res: Response): Promise<Respon
  * POST /api/admin/finances/payments
  */
 export async function recordInvoicePayment(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
 
   try {
-    const { invoiceId, amount, method, reference, notes } = req.body;
-    if (!invoiceId || !amount || !method) {
+    const {
+      invoiceId,
+      amount,
+      method,
+      paymentMethod,
+      reference,
+      notes,
+      note,
+      financialAccountId,
+      status = 'SUCCESSFUL',
+      paidAt,
+    } = req.body;
+    const resolvedMethod = method || paymentMethod;
+    if (!invoiceId || !amount || !resolvedMethod) {
       return res.status(400).json({ success: false, message: 'Invoice ID, Payment Amount, and Payment Method are required.' });
     }
 
     const payment = await recordPayment(prisma, {
       invoiceId: parseInt(invoiceId, 10),
       amount: parseFloat(amount),
-      method,
+      method: resolvedMethod,
       reference: reference || null,
       receivedBy: req.userId,
-      notes: notes || null,
+      notes: notes || note || null,
       branchId,
+      financialAccountId: financialAccountId ? Number(financialAccountId) : null,
+      status: String(status || 'SUCCESSFUL').toUpperCase() as 'PENDING' | 'SUCCESSFUL' | 'FAILED',
+      paidAt: paidAt || null,
+      actor: getActor(req),
     });
 
     const fullPayment = await prisma.payment.findUnique({
@@ -1344,15 +1547,47 @@ export async function exportFinancePdf(req: Request, res: Response): Promise<Res
  * GET /api/admin/finances/fee-groups
  */
 export async function getFeeGroups(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
 
   try {
-    const groups = await prisma.feeGroup.findMany({
-      where: { branchId },
-      orderBy: { createdAt: 'desc' },
+    const querySessionId = req.query?.sessionId;
+    const queryTermId = parseTermId(req.query?.termId ?? req.query?.term);
+    const includeUnassigned = String(req.query?.includeUnassigned || 'true') !== 'false';
+
+    const where: any = { branchId, active: true };
+    if (querySessionId && querySessionId !== 'all') {
+      const sId = Number(querySessionId);
+      if (Number.isInteger(sId) && sId > 0) {
+        where.AND = where.AND || [];
+        where.AND.push(includeUnassigned ? { OR: [{ sessionId: sId }, { sessionId: null }] } : { sessionId: sId });
+      }
+    }
+    if (queryTermId) {
+      where.AND = where.AND || [];
+      where.AND.push(includeUnassigned ? { OR: [{ termId: queryTermId }, { termId: null }] } : { termId: queryTermId });
+    }
+
+    const [groups, sessions] = await Promise.all([
+      prisma.feeGroup.findMany({
+        where,
+        orderBy: [{ sessionId: 'desc' }, { termId: 'asc' }, { createdAt: 'desc' }],
+      }),
+      getAvailableFinanceSessions(),
+    ]);
+    const sessionMap = new Map(sessions.map((s) => [s.id, s.schoolYear]));
+    const hydrated = await hydrateFeeGroups(branchId, groups);
+
+    return res.json({
+      success: true,
+      terms: ACADEMIC_TERMS,
+      sessions,
+      data: hydrated.map((g: any) => ({
+        ...g,
+        sessionName: g.sessionId ? sessionMap.get(g.sessionId) || `Session #${g.sessionId}` : null,
+        termLabel: g.termId ? getTermLabel(g.termId) : null,
+        missingTermOrSession: !g.sessionId || !g.termId,
+      })),
     });
-    const data = await hydrateFeeGroups(branchId, groups);
-    return res.json({ success: true, data });
   } catch (error: any) {
     console.error('[FINANCES] Fetch fee groups error:', error);
     return res.status(500).json({ success: false, message: error.message || 'Failed to fetch fee groups.' });
@@ -1361,13 +1596,24 @@ export async function getFeeGroups(req: Request, res: Response): Promise<Respons
 
 /**
  * POST /api/admin/finances/fee-groups
+ * Requires mandatory Academic Session & Term (1-3). If classes are selected, immediately
+ * propagates student payable invoices & double-entry billing journals.
  */
 export async function createFeeGroup(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
 
   try {
-    const { name, description, feeTypeIds, classIds, totalAmount } = req.body;
+    const { name, description, feeTypeIds, classIds, totalAmount, sessionId, termId, termLabel, dueDate } = req.body;
     if (!name) return res.status(400).json({ success: false, message: 'Fee group name is required.' });
+
+    const parsedSessionId = Number(sessionId);
+    const parsedTermId = parseTermId(termId ?? termLabel);
+    if (!Number.isInteger(parsedSessionId) || parsedSessionId <= 0 || !parsedTermId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Academic Session and Term (First Term, Second Term, or Third Term) are mandatory for a fee group.',
+      });
+    }
 
     const typeIds = parseJsonIdList(feeTypeIds);
     const allocatedClassIds = parseJsonIdList(classIds);
@@ -1378,6 +1624,9 @@ export async function createFeeGroup(req: Request, res: Response): Promise<Respo
         })
       : [];
     const validTypeIds = types.map((type) => type.id);
+    if (validTypeIds.length === 0) {
+      return res.status(400).json({ success: false, message: 'Select at least one active fee type for this fee group.' });
+    }
     const computedTotal = types.reduce((sum, type) => sum + Number(type.amount), 0);
 
     const newGroup = await prisma.feeGroup.create({
@@ -1387,28 +1636,39 @@ export async function createFeeGroup(req: Request, res: Response): Promise<Respo
         description: description || null,
         feeTypeIds: JSON.stringify(validTypeIds),
         classIds: JSON.stringify(allocatedClassIds),
-        totalAmount: totalAmount ? parseFloat(totalAmount) : computedTotal,
+        totalAmount: totalAmount ? fromMinor(toMinor(totalAmount)) : fromMinor(toMinor(computedTotal)),
+        sessionId: parsedSessionId,
+        termId: parsedTermId,
+        active: true,
       },
     });
 
+    let assignmentSummary: any = null;
     if (allocatedClassIds.length && validTypeIds.length) {
-      const sessionId = await activeSessionId(branchId, req.body?.sessionId);
-      await syncFeeGroupClassAssignments({
-        branchId: branchId!,
-        sessionId,
+      assignmentSummary = await assignFeeGroupToClassesAndStudents(prisma, {
+        branchId,
+        feeGroupId: newGroup.id,
+        sessionId: parsedSessionId,
+        termId: parsedTermId,
         feeTypeIds: validTypeIds,
         nextClassIds: allocatedClassIds,
         previousClassIds: [],
+        dueDate: dueDate || null,
+        actor: getActor(req),
       });
     }
 
     const [hydrated] = await hydrateFeeGroups(branchId, [newGroup]);
-    return res.json({
+    return res.status(201).json({
       success: true,
-      message: allocatedClassIds.length
-        ? 'Fee group created and allocated to the selected classes.'
-        : 'Fee group created successfully.',
-      data: hydrated,
+      message: assignmentSummary
+        ? `Fee group created & assigned to ${assignmentSummary.assignedClasses.length} class(es). Synced ${assignmentSummary.studentsFound} student(s): ${assignmentSummary.invoicesCreated} payable invoice(s) created, ${assignmentSummary.invoicesUpdated} updated.`
+        : `Fee group created for ${getTermLabel(parsedTermId)}.`,
+      data: {
+        ...hydrated,
+        termLabel: getTermLabel(parsedTermId),
+      },
+      assignmentSummary,
     });
   } catch (error: any) {
     console.error('[FINANCES] Save fee group error:', error);
@@ -1418,10 +1678,10 @@ export async function createFeeGroup(req: Request, res: Response): Promise<Respo
 
 /**
  * POST /api/admin/finances/fee-groups/:id/allocate
- * Allocate an existing fee group (its bundled types) to one or more classes.
+ * Allocate a fee group to one or more classes and immediately create/update student payable invoices.
  */
 export async function allocateFeeGroup(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
   const groupId = Number(req.params.id);
 
   try {
@@ -1441,6 +1701,15 @@ export async function allocateFeeGroup(req: Request, res: Response): Promise<Res
       });
     }
 
+    const resolvedSessionId = Number(req.body?.sessionId ?? group.sessionId);
+    const resolvedTermId = parseTermId(req.body?.termId ?? req.body?.termLabel ?? group.termId);
+    if (!Number.isInteger(resolvedSessionId) || resolvedSessionId <= 0 || !resolvedTermId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Academic Session and Term (First, Second, or Third Term) are required before assigning a fee group to classes.',
+      });
+    }
+
     const types = await prisma.feeType.findMany({
       where: { id: { in: typeIds }, branchId, active: true },
       select: { id: true, amount: true },
@@ -1452,22 +1721,27 @@ export async function allocateFeeGroup(req: Request, res: Response): Promise<Res
 
     const previousClassIds = parseJsonIdList(group.classIds);
     const previousFeeTypeIds = parseJsonIdList(group.feeTypeIds);
-    const sessionId = await activeSessionId(branchId, req.body?.sessionId);
 
-    await syncFeeGroupClassAssignments({
-      branchId: branchId!,
-      sessionId,
+    const assignmentSummary = await assignFeeGroupToClassesAndStudents(prisma, {
+      branchId,
+      feeGroupId: group.id,
+      sessionId: resolvedSessionId,
+      termId: resolvedTermId,
       feeTypeIds: validTypeIds,
       nextClassIds,
       previousClassIds,
       previousFeeTypeIds,
+      dueDate: req.body?.dueDate || null,
+      actor: getActor(req),
     });
 
     const updated = await prisma.feeGroup.update({
       where: { id: group.id },
       data: {
         feeTypeIds: JSON.stringify(validTypeIds),
-        classIds: JSON.stringify(nextClassIds),
+        classIds: JSON.stringify(assignmentSummary.classIds),
+        sessionId: resolvedSessionId,
+        termId: resolvedTermId,
         totalAmount: types.reduce((sum, type) => sum + Number(type.amount), 0),
       },
     });
@@ -1475,10 +1749,11 @@ export async function allocateFeeGroup(req: Request, res: Response): Promise<Res
     const [hydrated] = await hydrateFeeGroups(branchId, [updated]);
     return res.json({
       success: true,
-      message: nextClassIds.length
-        ? `Fee group allocated to ${nextClassIds.length} class${nextClassIds.length === 1 ? '' : 'es'}.`
-        : 'Class allocation cleared for this fee group.',
-      data: hydrated,
+      message: assignmentSummary.classIds.length
+        ? `Assigned to ${assignmentSummary.classIds.length} class(es) for ${getTermLabel(resolvedTermId)}. Synced ${assignmentSummary.studentsFound} student(s): ${assignmentSummary.invoicesCreated} created, ${assignmentSummary.invoicesUpdated} updated, ${assignmentSummary.duplicatesSkipped} already up to date.`
+        : 'Class allocation cleared for this fee group (historical student invoices and payments preserved).',
+      data: { ...hydrated, termLabel: getTermLabel(resolvedTermId) },
+      assignmentSummary,
     });
   } catch (error: any) {
     console.error('[FINANCES] Allocate fee group error:', error);
@@ -1490,7 +1765,7 @@ export async function allocateFeeGroup(req: Request, res: Response): Promise<Res
  * PUT /api/admin/finances/fee-groups/:id
  */
 export async function updateFeeGroup(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
   const id = Number(req.params.id);
 
   try {
@@ -1501,9 +1776,11 @@ export async function updateFeeGroup(req: Request, res: Response): Promise<Respo
       return res.status(404).json({ success: false, message: 'Fee group not found.' });
     }
 
-    const { name, description, feeTypeIds, classIds, totalAmount } = req.body;
+    const { name, description, feeTypeIds, classIds, totalAmount, sessionId, termId, termLabel, dueDate } = req.body;
     const typeIds = feeTypeIds !== undefined ? parseJsonIdList(feeTypeIds) : parseJsonIdList(existing.feeTypeIds);
     const allocatedClassIds = classIds !== undefined ? parseJsonIdList(classIds) : parseJsonIdList(existing.classIds);
+    const resolvedSessionId = sessionId !== undefined ? Number(sessionId) : existing.sessionId;
+    const resolvedTermId = termId !== undefined || termLabel !== undefined ? parseTermId(termId ?? termLabel) : existing.termId;
 
     const types = typeIds.length
       ? await prisma.feeType.findMany({
@@ -1521,26 +1798,36 @@ export async function updateFeeGroup(req: Request, res: Response): Promise<Respo
         ...(description !== undefined && { description: description || null }),
         feeTypeIds: JSON.stringify(validTypeIds),
         classIds: JSON.stringify(allocatedClassIds),
-        totalAmount: totalAmount !== undefined ? parseFloat(totalAmount) : computedTotal,
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+        ...(resolvedTermId ? { termId: resolvedTermId } : {}),
+        totalAmount: totalAmount !== undefined ? fromMinor(toMinor(totalAmount)) : fromMinor(toMinor(computedTotal)),
       },
     });
 
-    if (allocatedClassIds.length && validTypeIds.length) {
-      const sessionId = await activeSessionId(branchId, req.body?.sessionId);
-      await syncFeeGroupClassAssignments({
-        branchId: branchId!,
-        sessionId,
+    let assignmentSummary: any = null;
+    if (allocatedClassIds.length && validTypeIds.length && resolvedSessionId && resolvedTermId) {
+      assignmentSummary = await assignFeeGroupToClassesAndStudents(prisma, {
+        branchId,
+        feeGroupId: updated.id,
+        sessionId: resolvedSessionId,
+        termId: resolvedTermId,
         feeTypeIds: validTypeIds,
         nextClassIds: allocatedClassIds,
         previousClassIds: parseJsonIdList(existing.classIds),
+        previousFeeTypeIds: parseJsonIdList(existing.feeTypeIds),
+        dueDate: dueDate || null,
+        actor: getActor(req),
       });
     }
 
     const [hydrated] = await hydrateFeeGroups(branchId, [updated]);
     return res.json({
       success: true,
-      message: 'Fee group updated successfully.',
-      data: hydrated,
+      message: assignmentSummary
+        ? `Fee group updated & synced to ${assignmentSummary.studentsFound} student(s) (${assignmentSummary.invoicesCreated} created, ${assignmentSummary.invoicesUpdated} updated).`
+        : 'Fee group updated successfully.',
+      data: { ...hydrated, termLabel: resolvedTermId ? getTermLabel(resolvedTermId) : null },
+      assignmentSummary,
     });
   } catch (error: any) {
     console.error('[FINANCES] Update fee group error:', error);
@@ -1581,72 +1868,42 @@ export async function deleteFeeGroup(req: Request, res: Response): Promise<Respo
  * POST /api/admin/finances/bulk-dues-post
  */
 export async function bulkDuesPost(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
 
   try {
-    const { classId, termLabel, dueDate, feeTypeIds, sessionId } = req.body;
+    const { classId, termId, termLabel, dueDate, feeTypeIds, sessionId } = req.body;
     if (!classId || !feeTypeIds || !Array.isArray(feeTypeIds) || feeTypeIds.length === 0) {
       return res.status(400).json({ success: false, message: 'Class ID and selected Fee Types are required.' });
     }
 
     const cId = parseInt(classId, 10);
-    const activeSessionId = await resolveFinanceSession(branchId, sessionId);
-
-    const selectedFeeTypes = await prisma.feeType.findMany({
-      where: { id: { in: feeTypeIds.map((id: any) => parseInt(id, 10)) } },
-    });
-
-    if (selectedFeeTypes.length === 0) {
-      return res.status(400).json({ success: false, message: 'Selected Fee Types not found.' });
+    const resolvedSessionId = await resolveFinanceSession(branchId, sessionId);
+    const resolvedTermId = parseTermId(termId ?? termLabel);
+    if (!resolvedTermId) {
+      return res.status(400).json({ success: false, message: 'Academic Term (First Term, Second Term, or Third Term) is required.' });
     }
 
-    const totalInvoiceAmount = selectedFeeTypes.reduce((acc, ft) => acc + Number(ft.amount), 0);
-
-    const enrolls = await prisma.enroll.findMany({
-      where: { classId: cId, branchId, sessionId: activeSessionId },
-      include: { student: { select: { id: true, firstName: true, lastName: true, active: true } } },
+    const parsedFeeIds = feeTypeIds.map((id: any) => parseInt(id, 10)).filter((id: number) => Number.isInteger(id) && id > 0);
+    const syncResult = await assignFeeGroupToClassesAndStudents(prisma, {
+      branchId,
+      feeGroupId: null,
+      sessionId: resolvedSessionId,
+      termId: resolvedTermId,
+      feeTypeIds: parsedFeeIds,
+      nextClassIds: [cId],
+      previousClassIds: [],
+      dueDate: dueDate || null,
+      actor: getActor(req),
     });
 
-    const activeStudents = enrolls.filter((e) => e.student && e.student.active);
-
-    if (activeStudents.length === 0) {
+    if (syncResult.studentsFound === 0) {
       return res.status(400).json({ success: false, message: 'No active students enrolled in this class.' });
-    }
-
-    let createdCount = 0;
-
-    for (const e of activeStudents) {
-      const studentId = e.student.id;
-      const invoiceNo = `INV-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
-
-      await prisma.invoice.create({
-        data: {
-          branchId,
-          studentId,
-          invoiceNo,
-          termLabel: termLabel || 'Current Term',
-          totalAmount: totalInvoiceAmount,
-          paidAmount: 0,
-          balanceAmount: totalInvoiceAmount,
-          status: 'unpaid',
-          dueDate: dueDate ? new Date(dueDate) : new Date(Date.now() + 30 * 86400000),
-          sessionId: activeSessionId,
-          items: {
-            create: selectedFeeTypes.map((ft) => ({
-              description: `${ft.name} (${ft.code})`,
-              amount: Number(ft.amount),
-              feeTypeId: ft.id,
-            })),
-          },
-        },
-      });
-
-      createdCount++;
     }
 
     return res.json({
       success: true,
-      message: `Successfully posted bulk fee dues for ${createdCount} student(s) in selected class.`,
+      message: `Posted ${getTermLabel(resolvedTermId)} dues for ${syncResult.studentsFound} student(s): ${syncResult.invoicesCreated} created, ${syncResult.invoicesUpdated} updated, ${syncResult.duplicatesSkipped} already billed (duplicates prevented).`,
+      data: syncResult,
     });
   } catch (error: any) {
     console.error('[FINANCES] Bulk dues posting error:', error);
@@ -1658,57 +1915,45 @@ export async function bulkDuesPost(req: Request, res: Response): Promise<Respons
  * POST /api/admin/finances/bulk-payments-post
  */
 export async function bulkPaymentsPost(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
 
   try {
-    const { payments } = req.body;
+    const { payments, financialAccountId } = req.body;
     if (!Array.isArray(payments) || payments.length === 0) {
       return res.status(400).json({ success: false, message: 'Payments list is required.' });
     }
 
     let successCount = 0;
+    const errors: Array<{ invoiceId: number; message: string }> = [];
 
     for (const p of payments) {
       const invoiceId = parseInt(p.invoiceId, 10);
-      const paid = parseFloat(p.amountPaid);
+      const paid = parseFloat(p.amountPaid ?? p.amount);
       if (!invoiceId || isNaN(paid) || paid <= 0) continue;
 
-      const invoice = await prisma.invoice.findUnique({ where: { id: invoiceId } });
-      if (!invoice) continue;
-
-      const currentPaid = Number(invoice.paidAmount);
-      const newPaid = currentPaid + paid;
-      const total = Number(invoice.totalAmount);
-      const newBalance = Math.max(0, total - newPaid);
-      const newStatus = newBalance <= 0 ? 'paid' : 'partial';
-
-      await prisma.$transaction([
-        prisma.payment.create({
-          data: {
-            branchId,
-            invoiceId,
-            amount: paid,
-            method: p.paymentMethod || 'Bank Transfer',
-            reference: p.reference || `BULK-PAY-${Date.now()}`,
-          },
-        }),
-        prisma.invoice.update({
-          where: { id: invoiceId },
-          data: {
-            paidAmount: newPaid,
-            balanceAmount: newBalance,
-            status: newStatus,
-            updatedAt: new Date(),
-          },
-        }),
-      ]);
-
-      successCount++;
+      try {
+        await recordPayment(prisma, {
+          invoiceId,
+          amount: paid,
+          method: p.paymentMethod || p.method || 'Bank Transfer',
+          reference: p.reference || null,
+          notes: p.notes || 'Bulk payment collection',
+          branchId,
+          financialAccountId: p.financialAccountId ? Number(p.financialAccountId) : financialAccountId ? Number(financialAccountId) : null,
+          receivedBy: req.userId,
+          actor: getActor(req),
+        });
+        successCount++;
+      } catch (err: any) {
+        errors.push({ invoiceId, message: err?.message || 'Failed to post payment' });
+      }
     }
 
     return res.json({
       success: true,
-      message: `Bulk payment receipts posted successfully for ${successCount} invoice(s).`,
+      message: `Bulk payment receipts posted to ledger for ${successCount} invoice(s).`,
+      successCount,
+      errors,
     });
   } catch (error: any) {
     console.error('[FINANCES] Bulk payments error:', error);
@@ -1814,9 +2059,11 @@ export async function getRecentPayments(req: Request, res: Response): Promise<Re
  * GET /api/admin/finances/student-fee-summaries
  */
 export async function getStudentFeeSummaries(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
   const search = req.query.search ? String(req.query.search).trim() : '';
   const classId = req.query.classId ? Number(req.query.classId) : undefined;
+  const feeGroupId = req.query.feeGroupId ? Number(req.query.feeGroupId) : undefined;
+  const termId = parseTermId(req.query?.termId ?? req.query?.term);
   const statusFilter = req.query.status ? String(req.query.status) : undefined;
 
   try {
@@ -1827,7 +2074,7 @@ export async function getStudentFeeSummaries(req: Request, res: Response): Promi
       active: true,
     };
     if (classId) {
-      where.enrolls = { some: { classId } };
+      where.enrolls = { some: { classId, branchId } };
     }
     if (search) {
       where.OR = [
@@ -1837,10 +2084,25 @@ export async function getStudentFeeSummaries(req: Request, res: Response): Promi
       ];
     }
 
+    const invoiceWhere: any = {
+      branchId,
+      status: { not: 'voided' },
+      ...(req.query?.sessionId !== 'all' ? { sessionId } : {}),
+    };
+    if (termId) {
+      invoiceWhere.OR = [
+        { termId },
+        { termId: null, termLabel: getTermLabel(termId) },
+      ];
+    }
+    if (feeGroupId && Number.isInteger(feeGroupId)) {
+      invoiceWhere.feeGroupId = feeGroupId;
+    }
+
     const students = await prisma.student.findMany({
       where,
       orderBy: [{ firstName: 'asc' }],
-      take: 150,
+      take: 500,
       select: {
         id: true,
         firstName: true,
@@ -1849,32 +2111,38 @@ export async function getStudentFeeSummaries(req: Request, res: Response): Promi
         photo: true,
         gender: true,
         enrolls: {
+          where: { branchId },
           select: {
             class: { select: { id: true, name: true } },
             section: { select: { id: true, name: true } },
           },
-          orderBy: { id: 'desc' },
+          orderBy: [{ sessionId: 'desc' }, { id: 'desc' }],
           take: 1,
         },
         parent: { select: { id: true, name: true, mobileno: true, email: true } },
         invoices: {
-          where: {
-            branchId,
-            ...(req.query?.sessionId !== 'all' ? { sessionId } : {}),
-          },
+          where: invoiceWhere,
           select: {
             id: true,
             invoiceNo: true,
+            sessionId: true,
+            termId: true,
             termLabel: true,
+            feeGroupId: true,
             totalAmount: true,
             paidAmount: true,
+            discountAmount: true,
+            waivedAmount: true,
+            refundedAmount: true,
             balanceAmount: true,
             status: true,
             dueDate: true,
             issuedAt: true,
             items: {
+              where: { active: true },
               select: {
                 id: true,
+                feeTypeId: true,
                 description: true,
                 amount: true,
               },
@@ -1885,6 +2153,7 @@ export async function getStudentFeeSummaries(req: Request, res: Response): Promi
                 amount: true,
                 method: true,
                 reference: true,
+                status: true,
                 paidAt: true,
               },
               orderBy: { paidAt: 'desc' },
@@ -1897,7 +2166,7 @@ export async function getStudentFeeSummaries(req: Request, res: Response): Promi
 
     const results = students.map((s) => {
       const totalInvoiced = s.invoices.reduce((sum, inv) => sum + Number(inv.totalAmount), 0);
-      const totalPaid = s.invoices.reduce((sum, inv) => sum + Number(inv.paidAmount), 0);
+      const totalPaid = s.invoices.reduce((sum, inv) => sum + Math.max(0, Number(inv.paidAmount) - Number(inv.refundedAmount || 0)), 0);
       const totalBalance = s.invoices.reduce((sum, inv) => sum + Number(inv.balanceAmount), 0);
       const status = totalBalance <= 0 && totalInvoiced > 0 ? 'paid' : totalPaid > 0 ? 'partial' : totalInvoiced > 0 ? 'unpaid' : 'no_invoice';
       const currentEnroll = s.enrolls && s.enrolls.length ? s.enrolls[0] : null;
@@ -1925,16 +2194,21 @@ export async function getStudentFeeSummaries(req: Request, res: Response): Promi
     });
 
     let filtered = results;
+    if (feeGroupId && Number.isInteger(feeGroupId)) {
+      filtered = filtered.filter((r) => r.invoicesCount > 0);
+    }
     if (statusFilter && statusFilter !== 'all') {
       if (statusFilter === 'due') {
-        filtered = results.filter((r) => r.totalBalance > 0);
+        filtered = filtered.filter((r) => r.totalBalance > 0);
       } else {
-        filtered = results.filter((r) => r.status === statusFilter);
+        filtered = filtered.filter((r) => r.status === statusFilter);
       }
     }
 
     return res.json({
       success: true,
+      sessionId,
+      termId,
       data: filtered,
       totalCount: filtered.length,
     });
@@ -2175,9 +2449,10 @@ export async function getOfficeTransactions(req: Request, res: Response): Promis
  * POST /api/admin/finances/office-transactions
  */
 export async function createOfficeTransaction(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
 
   try {
+    await ensureBranchAccountingSeeded(prisma, branchId);
     const {
       type,
       voucherHeadId,
@@ -2187,10 +2462,20 @@ export async function createOfficeTransaction(req: Request, res: Response): Prom
       transactionDate,
       referenceNo,
       description,
+      payeeVendor,
+      attachmentUrl,
+      financialAccountId,
+      glAccountId,
+      isThirdPartyTrust = false,
+      sessionId,
+      termId,
     } = req.body;
-    if (!amount) return res.status(400).json({ success: false, message: 'Amount is required.' });
+    const amtMinor = toMinor(amount);
+    if (amtMinor <= 0) return res.status(400).json({ success: false, message: 'A positive amount is required.' });
+    const amt = fromMinor(amtMinor);
 
-    let headName = voucherHeadName || 'General';
+    const txType = String(type || 'EXPENSE').toUpperCase() === 'INCOME' ? 'INCOME' : 'EXPENSE';
+    let headName = voucherHeadName || (txType === 'INCOME' ? 'Other Operating Income' : 'Other Expenses');
     let headId = voucherHeadId ? parseInt(voucherHeadId, 10) : null;
     if (headId) {
       const head = await prisma.voucherHead.findFirst({ where: { id: headId, branchId } });
@@ -2202,37 +2487,144 @@ export async function createOfficeTransaction(req: Request, res: Response): Prom
       if (head) headId = head.id;
     }
 
-    const newTx = await prisma.officeTransaction.create({
-      data: {
+    const settings = await prisma.financeSettings.findUnique({ where: { branchId } });
+    const needsApproval =
+      txType === 'EXPENSE' &&
+      Boolean(settings?.requireExpenseApproval) &&
+      amtMinor >= toMinor(settings?.expenseApprovalThreshold || 0);
+
+    const created = await prisma.$transaction(async (tx) => {
+      const finAcc = await resolveFinancialAccountForMethod(tx, branchId, paymentMethod || 'Bank Transfer', financialAccountId ? Number(financialAccountId) : null);
+
+      let resolvedGlAccountId = glAccountId ? Number(glAccountId) : null;
+      if (resolvedGlAccountId) {
+        const gl = await tx.chartOfAccount.findFirst({ where: { id: resolvedGlAccountId, branchId } });
+        if (!gl) throw new Error('Selected accounting category does not belong to this school.');
+      } else {
+        const autoCode = classifyOfficeHeadAccountCode(txType, headName, Boolean(isThirdPartyTrust));
+        const gl = await tx.chartOfAccount.findUnique({ where: { branchId_code: { branchId, code: autoCode } } });
+        resolvedGlAccountId = gl?.id || null;
+      }
+
+      const refPrefix = txType === 'INCOME' ? 'INC' : 'EXP';
+      const voucherNo =
+        referenceNo && String(referenceNo).trim()
+          ? String(referenceNo).trim()
+          : await generateBranchSequenceRef(tx, branchId, refPrefix, 'officeTransaction');
+
+      const txDate = transactionDate ? new Date(transactionDate) : new Date();
+      const parsedSessionId = sessionId ? Number(sessionId) : await resolveFinanceSession(branchId);
+      const parsedTermId = parseTermId(termId);
+
+      const newTx = await tx.officeTransaction.create({
+        data: {
+          branchId,
+          type: txType,
+          voucherHeadId: headId,
+          voucherHeadName: headName,
+          amount: amt,
+          paymentMethod: paymentMethod || 'Bank Transfer',
+          transactionDate: txDate,
+          referenceNo: voucherNo,
+          description: description || null,
+          payeeVendor: payeeVendor || null,
+          attachmentUrl: attachmentUrl || null,
+          sessionId: parsedSessionId,
+          termId: parsedTermId,
+          financialAccountId: finAcc.id,
+          glAccountId: resolvedGlAccountId,
+          isThirdPartyTrust: Boolean(isThirdPartyTrust),
+          status: needsApproval ? 'PENDING_APPROVAL' : 'POSTED',
+          approvalStatus: needsApproval ? 'PENDING_APPROVAL' : 'POSTED',
+          createdBy: req.userId ? Number(req.userId) : null,
+          approvedBy: needsApproval ? null : req.userId ? Number(req.userId) : null,
+          approvedAt: needsApproval ? null : new Date(),
+        },
+      });
+
+      if (!needsApproval && resolvedGlAccountId) {
+        const desc = description || `${headName}${payeeVendor ? ` — ${payeeVendor}` : ''}`;
+        const lines =
+          txType === 'INCOME'
+            ? [
+                {
+                  accountId: finAcc.glAccountId,
+                  debit: amt,
+                  memo: desc,
+                  payerPayee: payeeVendor || 'Payer',
+                  paymentMethod: newTx.paymentMethod,
+                  financialAccountId: finAcc.id,
+                },
+                {
+                  accountId: resolvedGlAccountId,
+                  credit: amt,
+                  memo: desc,
+                  payerPayee: payeeVendor || 'Payer',
+                  paymentMethod: newTx.paymentMethod,
+                },
+              ]
+            : [
+                {
+                  accountId: resolvedGlAccountId,
+                  debit: amt,
+                  memo: desc,
+                  payerPayee: payeeVendor || 'Vendor',
+                  paymentMethod: newTx.paymentMethod,
+                },
+                {
+                  accountId: finAcc.glAccountId,
+                  credit: amt,
+                  memo: desc,
+                  payerPayee: payeeVendor || 'Vendor',
+                  paymentMethod: newTx.paymentMethod,
+                  financialAccountId: finAcc.id,
+                },
+              ];
+
+        const je = await postJournalEntry(tx, {
+          branchId,
+          entryDate: txDate,
+          sessionId: parsedSessionId,
+          termId: parsedTermId,
+          sourceType: txType === 'INCOME' ? 'OTHER_INCOME' : 'EXPENSE',
+          sourceId: newTx.id,
+          reference: voucherNo,
+          description: desc,
+          lines,
+          actor: getActor(req),
+        });
+
+        await tx.officeTransaction.update({
+          where: { id: newTx.id },
+          data: { journalEntryId: je.id },
+        });
+        return { ...newTx, journalEntryId: je.id, voucherNo };
+      }
+
+      await recordFinanceAudit(tx, {
         branchId,
-        type: type || 'EXPENSE',
-        voucherHeadId: headId,
-        voucherHeadName: headName,
-        amount: parseFloat(amount),
-        paymentMethod: paymentMethod || 'Bank Transfer',
-        transactionDate: transactionDate ? new Date(transactionDate) : new Date(),
-        referenceNo: referenceNo || null,
-        description: description || null,
-        status: 'POSTED',
-      },
+        actor: getActor(req),
+        action: needsApproval ? 'EXPENSE_SUBMITTED_FOR_APPROVAL' : `${txType}_RECORDED`,
+        entityType: 'OfficeTransaction',
+        entityId: newTx.id,
+        reference: voucherNo,
+        metadata: { amount: amt, type: txType, headName },
+      });
+
+      return { ...newTx, voucherNo };
     });
 
-    const voucherNo = newTx.referenceNo || `VCH-${String(newTx.id).padStart(5, '0')}`;
-    if (!newTx.referenceNo) {
-      await prisma.officeTransaction.update({
-        where: { id: newTx.id },
-        data: { referenceNo: voucherNo },
-      });
-    }
-
-    return res.json({
+    return res.status(201).json({
       success: true,
-      message: 'Voucher recorded and retained in the office register.',
-      data: { ...newTx, referenceNo: voucherNo, voucherNo },
+      message:
+        created.approvalStatus === 'PENDING_APPROVAL'
+          ? `Expense ${created.voucherNo} submitted for management approval.`
+          : `${txType === 'INCOME' ? 'Income' : 'Expense'} voucher ${created.voucherNo} posted to the double-entry ledger.`,
+      data: created,
     });
   } catch (error: any) {
     console.error('[FINANCES] Create office transaction error:', error);
-    return res.status(500).json({ success: false, message: error.message || 'Failed to record transaction.' });
+    return res.status(400).json({ success: false, message: error.message || 'Failed to record transaction.' });
   }
 }
 
@@ -2333,13 +2725,28 @@ export async function voidOfficeTransaction(req: Request, res: Response): Promis
       return res.status(400).json({ success: false, message: 'A void reason is required so the record can be retained for audit.' });
     }
 
-    const updated = await prisma.officeTransaction.update({
-      where: { id },
-      data: {
-        status: 'VOIDED',
-        voidedAt: new Date(),
-        voidReason,
-      },
+    const updated = await prisma.$transaction(async (tx) => {
+      let reversalJournalId: number | null = null;
+      if (existing.journalEntryId) {
+        const rev = await reverseJournalEntry(tx, {
+          branchId: branchId!,
+          journalEntryId: existing.journalEntryId,
+          reason: `Voucher ${existing.referenceNo || existing.id} voided: ${voidReason}`,
+          actor: getActor(req),
+        });
+        reversalJournalId = rev.id;
+      }
+
+      return tx.officeTransaction.update({
+        where: { id },
+        data: {
+          status: 'VOIDED',
+          approvalStatus: 'REVERSED',
+          voidedAt: new Date(),
+          voidReason,
+          ...(reversalJournalId ? { reversalJournalId } : {}),
+        },
+      });
     });
 
     return res.json({
@@ -2416,7 +2823,7 @@ export async function updateSchoolBank(req: Request, res: Response): Promise<Res
  * Deletes a recorded payment collection and reverts the invoice balances
  */
 export async function deleteInvoicePayment(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
   const paymentId = Number(req.params.id);
 
   if (!paymentId || isNaN(paymentId)) {
@@ -2424,71 +2831,119 @@ export async function deleteInvoicePayment(req: Request, res: Response): Promise
   }
 
   try {
-    const payment = await prisma.payment.findUnique({
-      where: { id: paymentId },
-      include: { invoice: true },
-    });
-
-    if (!payment) {
-      return res.status(404).json({ success: false, message: 'Payment record not found.' });
-    }
-
-    if (branchId && payment.branchId && payment.branchId !== branchId) {
-      return res.status(403).json({ success: false, message: 'Access denied: payment belongs to another branch.' });
-    }
-
-    await prisma.$transaction(async (tx) => {
-      // 1. Delete payment
-      await tx.payment.delete({
-        where: { id: paymentId },
-      });
-
-      // 2. Revert invoice balances if invoice exists
-      if (payment.invoice) {
-        const remainingPayments = await tx.payment.findMany({
-          where: { invoiceId: payment.invoiceId },
-          select: { amount: true },
-        });
-
-        const newPaid = remainingPayments.reduce((sum, p) => sum + Number(p.amount), 0);
-        const total = Number(payment.invoice.totalAmount);
-        const newBalance = Math.max(0, total - newPaid);
-
-        let status = 'partial';
-        if (newPaid === 0) {
-          status = 'unpaid';
-        } else if (newBalance <= 0) {
-          status = 'paid';
-        }
-
-        await tx.invoice.update({
-          where: { id: payment.invoiceId },
-          data: {
-            paidAmount: newPaid,
-            balanceAmount: newBalance,
-            status,
-            updatedAt: new Date(),
-          },
-        });
-      }
+    const reason = String(req.body?.reason || req.query?.reason || 'Reversed by authorised school finance user').trim();
+    const result = await reverseInvoicePayment(prisma, {
+      branchId,
+      paymentId,
+      reason,
+      actor: getActor(req),
     });
 
     return res.json({
       success: true,
-      message: `Fee payment of ₦${Number(payment.amount).toLocaleString()} deleted successfully.`,
+      message: `Payment #${paymentId} reversed with a full audit trail and double-entry mirror journal (${result.reversalJournal?.entryNo || 'posted'}).`,
+      data: result,
     });
   } catch (error: any) {
-    console.error('[FINANCES] Delete payment error:', error);
-    return res.status(500).json({ success: false, message: error.message || 'Failed to delete payment.' });
+    console.error('[FINANCES] Reverse payment error:', error);
+    return res.status(400).json({ success: false, message: error.message || 'Failed to reverse payment.' });
   }
 }
 
 /**
- * DELETE /api/admin/finances/invoices/:id
- * Deletes an issued fee invoice, its line items, and any linked payments
+ * POST /api/admin/finances/payments/:id/reverse
+ */
+export async function reversePaymentController(req: Request, res: Response): Promise<Response | void> {
+  const branchId = req.branchId!;
+  const paymentId = Number(req.params.id);
+  const reason = String(req.body?.reason || '').trim();
+  if (!reason) {
+    return res.status(400).json({ success: false, message: 'A reversal reason is required for audit compliance.' });
+  }
+  try {
+    const result = await reverseInvoicePayment(prisma, {
+      branchId,
+      paymentId,
+      reason,
+      actor: getActor(req),
+    });
+    return res.json({
+      success: true,
+      message: `Payment reversed cleanly (${result.reversalJournal?.entryNo || 'posted'}).`,
+      data: result,
+    });
+  } catch (error: any) {
+    return res.status(400).json({ success: false, message: error.message || 'Failed to reverse payment.' });
+  }
+}
+
+/**
+ * POST /api/admin/finances/refunds
+ */
+export async function createFeeRefundController(req: Request, res: Response): Promise<Response | void> {
+  const branchId = req.branchId!;
+  try {
+    const { invoiceId, paymentId, amount, method, financialAccountId, reason, refundDate } = req.body;
+    if (!invoiceId || !amount || !reason) {
+      return res.status(400).json({ success: false, message: 'Invoice ID, refund amount, and reason are required.' });
+    }
+    const refund = await issueFeeRefund(prisma, {
+      branchId,
+      invoiceId: Number(invoiceId),
+      paymentId: paymentId ? Number(paymentId) : null,
+      amount,
+      method: method || 'Bank Transfer',
+      financialAccountId: financialAccountId ? Number(financialAccountId) : null,
+      reason,
+      refundDate: refundDate || null,
+      actor: getActor(req),
+    });
+    return res.status(201).json({
+      success: true,
+      message: refund.status === 'PENDING_APPROVAL'
+        ? `Refund ${refund.reference} submitted for approval.`
+        : `Refund ${refund.reference} posted to ledger successfully.`,
+      data: refund,
+    });
+  } catch (error: any) {
+    return res.status(400).json({ success: false, message: error.message || 'Failed to issue refund.' });
+  }
+}
+
+/**
+ * POST /api/admin/finances/adjustments
+ */
+export async function createFeeAdjustmentController(req: Request, res: Response): Promise<Response | void> {
+  const branchId = req.branchId!;
+  try {
+    const { invoiceId, adjustmentType = 'DISCOUNT', amount, reason } = req.body;
+    if (!invoiceId || !amount || !reason) {
+      return res.status(400).json({ success: false, message: 'Invoice ID, adjustment amount, and reason are required.' });
+    }
+    const result = await applyFeeAdjustment(prisma, {
+      branchId,
+      invoiceId: Number(invoiceId),
+      adjustmentType: String(adjustmentType).toUpperCase() as 'DISCOUNT' | 'WAIVER' | 'CORRECTION',
+      amount,
+      reason,
+      actor: getActor(req),
+    });
+    return res.status(201).json({
+      success: true,
+      message: `Fee ${String(adjustmentType).toLowerCase()} (${result.adjustment.reference}) applied and posted to ledger.`,
+      data: result,
+    });
+  } catch (error: any) {
+    return res.status(400).json({ success: false, message: error.message || 'Failed to apply fee adjustment.' });
+  }
+}
+
+/**
+ * DELETE /api/admin/finances/invoices/:id & POST /api/admin/finances/invoices/:id/void
+ * Never hard-deletes invoices or historical payments; voids unpaid invoices with reversal journal.
  */
 export async function deleteInvoice(req: Request, res: Response): Promise<Response | void> {
-  const branchId = req.branchId;
+  const branchId = req.branchId!;
   const invoiceId = Number(req.params.id);
 
   if (!invoiceId || isNaN(invoiceId)) {
@@ -2496,43 +2951,198 @@ export async function deleteInvoice(req: Request, res: Response): Promise<Respon
   }
 
   try {
-    const invoice = await prisma.invoice.findUnique({
-      where: { id: invoiceId },
-      include: { payments: true, items: true },
+    const reason = String(req.body?.reason || req.query?.reason || 'Voided by authorised school finance user').trim();
+    const updated = await voidFeeInvoice(prisma, {
+      branchId,
+      invoiceId,
+      reason,
+      actor: getActor(req),
     });
 
-    if (!invoice) {
-      return res.status(404).json({ success: false, message: 'Invoice not found.' });
+    return res.json({
+      success: true,
+      message: `Fee invoice #${updated.invoiceNo} voided with reversal entry and retained for audit.`,
+      data: updated,
+    });
+  } catch (error: any) {
+    console.error('[FINANCES] Void invoice error:', error);
+    return res.status(400).json({ success: false, message: error.message || 'Failed to void fee invoice.' });
+  }
+}
+
+/**
+ * GET /api/admin/finances/legacy-review
+ * Identifies and flags existing fee types, fee groups, fee assignments, and invoices
+ * missing an Academic Session and/or Term (1-3) for authorised manual review (never guessed).
+ */
+export async function getLegacyFeesForReview(req: Request, res: Response): Promise<Response | void> {
+  const branchId = req.branchId!;
+  try {
+    const [feeTypes, feeGroups, feeAssignments, invoices, sessions] = await Promise.all([
+      prisma.feeType.findMany({
+        where: { branchId, active: true, OR: [{ sessionId: null }, { termId: null }] },
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.feeGroup.findMany({
+        where: { branchId, active: true, OR: [{ sessionId: null }, { termId: null }] },
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.feeAssignment.findMany({
+        where: { branchId, active: true, termId: null },
+        include: {
+          feeType: { select: { id: true, name: true, code: true, amount: true } },
+          class: { select: { id: true, name: true } },
+        },
+        take: 100,
+      }),
+      prisma.invoice.findMany({
+        where: { branchId, status: { not: 'voided' }, termId: null },
+        include: {
+          student: { select: { id: true, firstName: true, lastName: true, registerNo: true } },
+          payments: { select: { id: true, amount: true, status: true } },
+        },
+        orderBy: { issuedAt: 'desc' },
+        take: 150,
+      }),
+      getAvailableFinanceSessions(),
+    ]);
+
+    return res.json({
+      success: true,
+      terms: ACADEMIC_TERMS,
+      sessions,
+      summary: {
+        feeTypesMissingCount: feeTypes.length,
+        feeGroupsMissingCount: feeGroups.length,
+        feeAssignmentsMissingCount: feeAssignments.length,
+        invoicesMissingCount: invoices.length,
+        totalFlagged: feeTypes.length + feeGroups.length + feeAssignments.length + invoices.length,
+      },
+      data: {
+        feeTypes: feeTypes.map((f) => ({ ...f, amount: Number(f.amount) })),
+        feeGroups: feeGroups.map((g) => ({ ...g, totalAmount: Number(g.totalAmount) })),
+        feeAssignments,
+        invoices: invoices.map((inv) => ({
+          id: inv.id,
+          invoiceNo: inv.invoiceNo,
+          sessionId: inv.sessionId,
+          termId: inv.termId,
+          termLabel: inv.termLabel,
+          totalAmount: Number(inv.totalAmount),
+          paidAmount: Number(inv.paidAmount),
+          balanceAmount: Number(inv.balanceAmount),
+          status: inv.status,
+          paymentsCount: inv.payments.length,
+          studentName: inv.student ? `${inv.student.firstName || ''} ${inv.student.lastName || ''}`.trim() : `Student #${inv.studentId}`,
+          registerNo: inv.student?.registerNo || 'N/A',
+          issuedAt: inv.issuedAt,
+        })),
+      },
+    });
+  } catch (error: any) {
+    console.error('[FINANCES] Legacy review fetch error:', error);
+    return res.status(500).json({ success: false, message: error.message || 'Failed to load legacy fees needing term/session review.' });
+  }
+}
+
+/**
+ * POST /api/admin/finances/legacy-review/assign
+ * Assigns an authorised Academic Session & Term (1-3) to flagged legacy records while
+ * preserving 100% of existing payment history and journal records.
+ */
+export async function assignLegacyFeeTermSession(req: Request, res: Response): Promise<Response | void> {
+  const branchId = req.branchId!;
+  try {
+    const { entityType, ids, sessionId, termId, termLabel } = req.body;
+    const parsedSessionId = Number(sessionId);
+    const parsedTermId = parseTermId(termId ?? termLabel);
+    const parsedIds = Array.isArray(ids) ? ids.map(Number).filter((id) => Number.isInteger(id) && id > 0) : [];
+
+    if (!entityType || parsedIds.length === 0) {
+      return res.status(400).json({ success: false, message: 'entityType and at least one record ID are required.' });
+    }
+    if (!Number.isInteger(parsedSessionId) || parsedSessionId <= 0 || !parsedTermId) {
+      return res.status(400).json({ success: false, message: 'Valid Academic Session and Term (1=First, 2=Second, 3=Third) are required.' });
     }
 
-    if (branchId && invoice.branchId && invoice.branchId !== branchId) {
-      return res.status(403).json({ success: false, message: 'Access denied: invoice belongs to another branch.' });
-    }
+    const label = getTermLabel(parsedTermId);
+    let updatedCount = 0;
 
     await prisma.$transaction(async (tx) => {
-      // 1. Delete associated payments
-      await tx.payment.deleteMany({
-        where: { invoiceId },
-      });
+      if (entityType === 'feeType') {
+        const res = await tx.feeType.updateMany({
+          where: { branchId, id: { in: parsedIds } },
+          data: { sessionId: parsedSessionId, termId: parsedTermId },
+        });
+        updatedCount = res.count;
+      } else if (entityType === 'feeGroup') {
+        const res = await tx.feeGroup.updateMany({
+          where: { branchId, id: { in: parsedIds } },
+          data: { sessionId: parsedSessionId, termId: parsedTermId },
+        });
+        updatedCount = res.count;
+      } else if (entityType === 'feeAssignment') {
+        const res = await tx.feeAssignment.updateMany({
+          where: { branchId, id: { in: parsedIds } },
+          data: { sessionId: parsedSessionId, termId: parsedTermId },
+        });
+        updatedCount = res.count;
+      } else if (entityType === 'invoice') {
+        const res = await tx.invoice.updateMany({
+          where: { branchId, id: { in: parsedIds } },
+          data: { sessionId: parsedSessionId, termId: parsedTermId, termLabel: label },
+        });
+        updatedCount = res.count;
 
-      // 2. Delete invoice line items
-      await tx.invoiceItem.deleteMany({
-        where: { invoiceId },
-      });
+        // Also update linked billing/payment journal entries' session/term metadata without altering amounts
+        const linked = await tx.invoice.findMany({
+          where: { branchId, id: { in: parsedIds } },
+          select: { journalEntryId: true, payments: { select: { journalEntryId: true } } },
+        });
+        const jeIds = [
+          ...linked.map((i) => i.journalEntryId).filter(Boolean),
+          ...linked.flatMap((i) => i.payments.map((p) => p.journalEntryId).filter(Boolean)),
+        ] as number[];
+        if (jeIds.length > 0) {
+          await tx.journalEntry.updateMany({
+            where: { branchId, id: { in: jeIds } },
+            data: { sessionId: parsedSessionId, termId: parsedTermId },
+          });
+        }
+      } else {
+        throw new Error('Invalid entityType. Expected feeType, feeGroup, feeAssignment, or invoice.');
+      }
 
-      // 3. Delete invoice
-      await tx.invoice.delete({
-        where: { id: invoiceId },
+      await recordFinanceAudit(tx, {
+        branchId,
+        actor: getActor(req),
+        action: 'LEGACY_TERM_SESSION_ASSIGNED',
+        entityType: String(entityType),
+        metadata: { ids: parsedIds, sessionId: parsedSessionId, termId: parsedTermId, updatedCount },
       });
     });
 
     return res.json({
       success: true,
-      message: `Fee invoice #${invoice.invoiceNo} deleted successfully.`,
+      message: `Updated ${updatedCount} legacy ${entityType} record(s) to ${label} while preserving payment history.`,
+      updatedCount,
     });
   } catch (error: any) {
-    console.error('[FINANCES] Delete invoice error:', error);
-    return res.status(500).json({ success: false, message: error.message || 'Failed to delete fee invoice.' });
+    return res.status(400).json({ success: false, message: error.message || 'Failed to assign session/term to legacy records.' });
+  }
+}
+
+export async function syncLedgerBackfillController(req: Request, res: Response): Promise<Response | void> {
+  const branchId = req.branchId!;
+  try {
+    const result = await syncLegacyFinanceToLedger(prisma, branchId);
+    return res.json({
+      success: true,
+      message: `Ledger synchronized: ${result.syncedInvoices} invoices, ${result.syncedPayments} payments, ${result.syncedOfficeTxs} income/expense vouchers mapped.`,
+      data: result,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to synchronize ledger.' });
   }
 }
 

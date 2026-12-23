@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import prisma from '../../lib/prisma';
 import { recordPayment } from '../../lib/accountingService';
+import { ACADEMIC_TERMS, getTermLabel, parseTermId } from '../../lib/ledgerService';
 import { initializeOnlinePayment, publicPaymentConfig, verifyOnlinePayment } from '../../lib/paymentGateway';
 
 /**
@@ -8,43 +9,80 @@ import { initializeOnlinePayment, publicPaymentConfig, verifyOnlinePayment } fro
  */
 export async function getChildInvoices(req: Request, res: Response): Promise<Response | void> {
   try {
-    const invoices = await prisma.invoice.findMany({
-      where: {
-        studentId: req.studentId,
-        branchId: req.studentBranchId,
-      },
-      include: {
-        items: true,
-        payments: {
-          orderBy: { createdAt: 'desc' },
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    const requestedSessionId = req.query?.sessionId ? Number(req.query.sessionId) : null;
+    const requestedTermId = parseTermId(req.query?.termId ?? req.query?.term);
 
-    const schoolBank = await prisma.schoolBank.findFirst({
-      where: {
-        branchId: req.studentBranchId,
-        isActive: true,
-      },
-    });
+    const where: any = {
+      studentId: req.studentId,
+      branchId: req.studentBranchId,
+      status: { not: 'voided' },
+    };
+    if (requestedSessionId && Number.isInteger(requestedSessionId) && requestedSessionId > 0) {
+      where.sessionId = requestedSessionId;
+    }
+    if (requestedTermId) {
+      where.OR = [
+        { termId: requestedTermId },
+        { termId: null, termLabel: getTermLabel(requestedTermId) },
+      ];
+    }
+
+    const [invoices, schoolBank, financialBank, sessions] = await Promise.all([
+      prisma.invoice.findMany({
+        where,
+        include: {
+          items: { where: { active: true } },
+          payments: { orderBy: { paidAt: 'desc' } },
+        },
+        orderBy: [{ sessionId: 'desc' }, { termId: 'desc' }, { createdAt: 'desc' }],
+      }),
+      prisma.schoolBank.findFirst({
+        where: {
+          branchId: req.studentBranchId,
+          isActive: true,
+        },
+      }),
+      prisma.financialAccount.findFirst({
+        where: { branchId: req.studentBranchId, accountType: 'BANK', active: true },
+        orderBy: [{ isDefault: 'desc' }, { id: 'asc' }],
+      }),
+      prisma.schoolYear.findMany({
+        select: { id: true, schoolYear: true },
+        orderBy: { id: 'desc' },
+      }),
+    ]);
+
+    const sessionMap = new Map(sessions.map((s) => [s.id, s.schoolYear]));
 
     let totalFeeAmount = 0;
     let totalPaidAmount = 0;
+    let totalBalance = 0;
 
     const formattedInvoices = invoices.map((inv) => {
       const amount = Number(inv.totalAmount || 0);
-      const paid = Number(inv.paidAmount || 0);
-      const balance = Number(inv.balanceAmount || 0);
+      const discount = Number(inv.discountAmount || 0) + Number(inv.waivedAmount || 0);
+      const refunded = Number(inv.refundedAmount || 0);
+      const paid = Math.max(0, Number(inv.paidAmount || 0) - refunded);
+      const balance = Math.max(0, Number(inv.balanceAmount || 0));
       totalFeeAmount += amount;
       totalPaidAmount += paid;
+      totalBalance += balance;
+
+      const resolvedTermId = inv.termId ?? parseTermId(inv.termLabel);
+      const resolvedTermLabel = inv.termLabel || getTermLabel(resolvedTermId);
 
       return {
         id: inv.id,
         invoiceNo: inv.invoiceNo || `INV-${inv.id}`,
-        title: 'Term Fee Invoice',
+        title: `${resolvedTermLabel} Fee Invoice`,
+        sessionId: inv.sessionId,
+        sessionName: sessionMap.get(inv.sessionId) || `Session #${inv.sessionId}`,
+        termId: resolvedTermId,
+        termLabel: resolvedTermLabel,
         amount,
-        discount: 0,
+        discount,
+        waived: Number(inv.waivedAmount || 0),
+        refunded,
         fine: 0,
         paidAmount: paid,
         balance,
@@ -61,17 +99,21 @@ export async function getChildInvoices(req: Request, res: Response): Promise<Res
           amount: Number(p.amount || 0),
           paymentMethod: p.method,
           transactionRef: p.reference,
-          paidAt: p.createdAt,
+          status: p.status || 'SUCCESSFUL',
+          paidAt: p.paidAt || p.createdAt,
         })),
       };
     });
 
-    const totalBalance = Math.max(0, totalFeeAmount - totalPaidAmount);
-
-    return res.json({
-      success: true,
-      invoices: formattedInvoices,
-      schoolBank: schoolBank
+    const resolvedBank = financialBank?.bankName
+      ? {
+          bankName: financialBank.bankName,
+          accountName: financialBank.accountName || financialBank.name,
+          accountNumber: financialBank.accountNumber || '',
+          branchName: financialBank.branchName,
+          sortCode: financialBank.sortCode,
+        }
+      : schoolBank
         ? {
             bankName: schoolBank.bankName,
             accountName: schoolBank.accountName,
@@ -79,7 +121,14 @@ export async function getChildInvoices(req: Request, res: Response): Promise<Res
             branchName: schoolBank.branchName,
             sortCode: schoolBank.sortCode,
           }
-        : null,
+        : null;
+
+    return res.json({
+      success: true,
+      invoices: formattedInvoices,
+      schoolBank: resolvedBank,
+      sessions,
+      terms: ACADEMIC_TERMS,
       totalFeeAmount,
       totalPaidAmount,
       totalBalance,
@@ -116,6 +165,7 @@ export async function initializeChildInvoicePayment(req: Request, res: Response)
         id: invoiceId,
         studentId: req.studentId,
         branchId: req.studentBranchId,
+        status: { not: 'voided' },
       },
     });
     if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found.' });
@@ -157,7 +207,7 @@ export async function verifyChildInvoicePayment(req: Request, res: Response): Pr
     }
 
     const existing = await prisma.payment.findFirst({
-      where: { reference, invoiceId: invoice.id },
+      where: { reference, invoiceId: invoice.id, status: 'SUCCESSFUL' },
     });
     if (existing) {
       return res.json({ success: true, message: 'Payment already recorded.', alreadyRecorded: true });
@@ -168,9 +218,11 @@ export async function verifyChildInvoicePayment(req: Request, res: Response): Pr
       amount: verified.amount,
       method: verified.provider,
       reference,
+      status: 'SUCCESSFUL',
       receivedBy: Number(req.userId) || undefined,
       notes: `Verified ${verified.provider} payment`,
       branchId: invoice.branchId,
+      actor: { id: Number(req.userId), name: req.user?.username || 'Parent Portal', role: 6 },
     });
 
     return res.json({ success: true, message: 'Payment verified and recorded.' });

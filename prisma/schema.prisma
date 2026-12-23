@@ -109,6 +109,17 @@ model Branch {
   subjectCommentAssessments SubjectCommentAssessment[]
   examSetups                ExamSetup[]
   studentComponentScores    StudentComponentScore[]
+  chartOfAccounts           ChartOfAccount[]
+  financialAccounts         FinancialAccount[]
+  journalEntries            JournalEntry[]
+  journalLines              JournalLine[]
+  feeRefunds                FeeRefund[]
+  feeAdjustments            FeeAdjustment[]
+  bankStatementLines        BankStatementLine[]
+  accountingPeriods         AccountingPeriod[]
+  financeSettings           FinanceSettings?
+  financePermissions        FinancePermission[]
+  financeAuditLogs          FinanceAuditLog[]
 
   @@map("branches")
 }
@@ -1196,15 +1207,19 @@ model VerificationLog {
 }
 
 model FeeType {
-  id        Int       @id @default(autoincrement())
-  name      String
-  code      String    @map("code")
-  amount    Decimal   @db.Decimal(18, 2)
-  currency  String    @default("NGN")
-  frequency String    @default("per_term")
-  active    Boolean   @default(true)
-  createdAt DateTime  @default(now()) @map("created_at")
-  updatedAt DateTime? @updatedAt @map("updated_at")
+  id                Int       @id @default(autoincrement())
+  name              String
+  code              String    @map("code")
+  amount            Decimal   @db.Decimal(18, 2)
+  currency          String    @default("NGN")
+  frequency         String    @default("per_term")
+  sessionId         Int?      @map("session_id")
+  termId            Int?      @map("term_id") // 1=First Term, 2=Second Term, 3=Third Term
+  incomeAccountId   Int?      @map("income_account_id")
+  isThirdPartyTrust Boolean   @default(false) @map("is_third_party_trust")
+  active            Boolean   @default(true)
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime? @updatedAt @map("updated_at")
 
   branchId Int    @map("branch_id")
   branch   Branch @relation(fields: [branchId], references: [id])
@@ -1214,14 +1229,15 @@ model FeeType {
 
   @@unique([branchId, code])
   @@index([branchId])
+  @@index([branchId, sessionId, termId])
   @@map("fee_types")
 }
 
 model FeeAssignment {
-  id        Int      @id @default(autoincrement())
-  active    Boolean  @default(true)
+  id         Int      @id @default(autoincrement())
+  active     Boolean  @default(true)
   isOptional Boolean  @default(false) @map("is_optional")
-  createdAt DateTime @default(now()) @map("created_at")
+  createdAt  DateTime @default(now()) @map("created_at")
 
   feeTypeId Int     @map("fee_type_id")
   feeType   FeeType @relation(fields: [feeTypeId], references: [id])
@@ -1232,24 +1248,36 @@ model FeeAssignment {
   classId Int?   @map("class_id")
   class   Class? @relation(fields: [classId], references: [id])
 
-  sessionId Int @map("session_id")
+  sessionId  Int  @map("session_id")
+  termId     Int? @map("term_id")
+  feeGroupId Int? @map("fee_group_id")
 
   @@index([branchId, sessionId])
+  @@index([branchId, sessionId, termId, classId])
   @@map("fee_assignments")
 }
 
 model Invoice {
-  id            Int       @id @default(autoincrement())
-  invoiceNo     String    @unique @map("invoice_no")
-  termLabel     String?   @map("term_label")
-  totalAmount   Decimal   @map("total_amount") @db.Decimal(18, 2)
-  paidAmount    Decimal   @default(0) @map("paid_amount") @db.Decimal(18, 2)
-  balanceAmount Decimal   @map("balance_amount") @db.Decimal(18, 2)
-  status        String    @default("unpaid") @map("status") // unpaid | partial | paid | waived
-  dueDate       DateTime? @map("due_date")
-  issuedAt      DateTime  @default(now()) @map("issued_at")
-  createdAt     DateTime  @default(now()) @map("created_at")
-  updatedAt     DateTime? @updatedAt @map("updated_at")
+  id             Int       @id @default(autoincrement())
+  invoiceNo      String    @unique @map("invoice_no")
+  termLabel      String?   @map("term_label")
+  termId         Int?      @map("term_id") // 1=First Term, 2=Second Term, 3=Third Term
+  classId        Int?      @map("class_id")
+  feeGroupId     Int?      @map("fee_group_id")
+  totalAmount    Decimal   @map("total_amount") @db.Decimal(18, 2)
+  paidAmount     Decimal   @default(0) @map("paid_amount") @db.Decimal(18, 2)
+  discountAmount Decimal   @default(0) @map("discount_amount") @db.Decimal(18, 2)
+  waivedAmount   Decimal   @default(0) @map("waived_amount") @db.Decimal(18, 2)
+  refundedAmount Decimal   @default(0) @map("refunded_amount") @db.Decimal(18, 2)
+  balanceAmount  Decimal   @map("balance_amount") @db.Decimal(18, 2)
+  status         String    @default("unpaid") @map("status") // unpaid | partial | paid | waived | voided
+  dueDate        DateTime? @map("due_date")
+  issuedAt       DateTime  @default(now()) @map("issued_at")
+  journalEntryId Int?      @map("journal_entry_id")
+  voidedAt       DateTime? @map("voided_at")
+  voidReason     String?   @map("void_reason") @db.Text
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime? @updatedAt @map("updated_at")
 
   studentId Int     @map("student_id")
   student   Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
@@ -1259,20 +1287,27 @@ model Invoice {
 
   sessionId Int @map("session_id")
 
-  items    InvoiceItem[]
-  payments Payment[]
+  items       InvoiceItem[]
+  payments    Payment[]
+  refunds     FeeRefund[]
+  adjustments FeeAdjustment[]
 
   @@index([studentId])
   @@index([branchId, sessionId])
+  @@index([branchId, sessionId, termId])
+  @@index([branchId, studentId, sessionId, termId])
   @@index([status])
   @@map("invoices")
 }
 
 model InvoiceItem {
-  id          Int      @id @default(autoincrement())
+  id          Int       @id @default(autoincrement())
   description String
-  amount      Decimal  @db.Decimal(18, 2)
-  createdAt   DateTime @default(now()) @map("created_at")
+  amount      Decimal   @db.Decimal(18, 2)
+  feeGroupId  Int?      @map("fee_group_id")
+  active      Boolean   @default(true)
+  reversedAt  DateTime? @map("reversed_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
 
   invoiceId Int     @map("invoice_id")
   invoice   Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
@@ -1284,14 +1319,21 @@ model InvoiceItem {
 }
 
 model Payment {
-  id         Int      @id @default(autoincrement())
-  amount     Decimal  @db.Decimal(18, 2)
-  method     String   @map("method") // cash | bank_transfer | pos
-  reference  String?  @map("reference")
-  receivedBy Int?     @map("received_by")
-  notes      String?  @db.Text
-  paidAt     DateTime @default(now()) @map("paid_at")
-  createdAt  DateTime @default(now()) @map("created_at")
+  id                 Int       @id @default(autoincrement())
+  amount             Decimal   @db.Decimal(18, 2)
+  method             String    @map("method") // cash | bank_transfer | pos | paystack | flutterwave
+  reference          String?   @map("reference")
+  status             String    @default("SUCCESSFUL") @map("status") // PENDING | SUCCESSFUL | FAILED | REVERSED | REFUNDED
+  receivedBy         Int?      @map("received_by")
+  notes              String?   @db.Text
+  financialAccountId Int?      @map("financial_account_id")
+  journalEntryId     Int?      @map("journal_entry_id")
+  reversedAt         DateTime? @map("reversed_at")
+  reversedBy         Int?      @map("reversed_by")
+  reversalReason     String?   @map("reversal_reason") @db.Text
+  refundedAmount     Decimal   @default(0) @map("refunded_amount") @db.Decimal(18, 2)
+  paidAt             DateTime  @default(now()) @map("paid_at")
+  createdAt          DateTime  @default(now()) @map("created_at")
 
   invoiceId Int     @map("invoice_id")
   invoice   Invoice @relation(fields: [invoiceId], references: [id])
@@ -1301,6 +1343,8 @@ model Payment {
 
   @@index([invoiceId])
   @@index([branchId, paidAt])
+  @@index([branchId, status])
+  @@index([branchId, reference])
   @@map("payments")
 }
 
@@ -2227,12 +2271,16 @@ model FeeGroup {
   feeTypeIds  String    @default("[]") @map("fee_type_ids")
   classIds    String    @default("[]") @map("class_ids")
   totalAmount Decimal   @default(0) @map("total_amount") @db.Decimal(18, 2)
+  sessionId   Int?      @map("session_id")
+  termId      Int?      @map("term_id") // 1=First Term, 2=Second Term, 3=Third Term
+  active      Boolean   @default(true)
   createdAt   DateTime  @default(now()) @map("created_at")
   updatedAt   DateTime? @updatedAt @map("updated_at")
 
   branch Branch @relation(fields: [branchId], references: [id])
 
   @@index([branchId])
+  @@index([branchId, sessionId, termId])
   @@map("fee_groups")
 }
 
@@ -2253,29 +2301,45 @@ model VoucherHead {
 }
 
 model OfficeTransaction {
-  id              Int       @id @default(autoincrement())
-  branchId        Int       @map("branch_id")
-  type            String    @default("EXPENSE")
-  voucherHeadId   Int?      @map("voucher_head_id")
-  voucherHeadName String?   @map("voucher_head_name")
-  amount          Decimal   @db.Decimal(18, 2)
-  originalAmount  Decimal?  @map("original_amount") @db.Decimal(18, 2)
-  paymentMethod   String    @default("Bank Transfer") @map("payment_method")
-  transactionDate DateTime  @default(now()) @map("transaction_date")
-  referenceNo     String?   @map("reference_no")
-  description     String?   @db.Text
-  status          String    @default("POSTED") // POSTED | AMENDED | VOIDED
-  amendmentNote   String?   @map("amendment_note") @db.Text
-  amendedAt       DateTime? @map("amended_at")
-  voidedAt        DateTime? @map("voided_at")
-  voidReason      String?   @map("void_reason") @db.Text
-  createdAt       DateTime  @default(now()) @map("created_at")
-  updatedAt       DateTime? @updatedAt @map("updated_at")
+  id                 Int       @id @default(autoincrement())
+  branchId           Int       @map("branch_id")
+  type               String    @default("EXPENSE") // INCOME | EXPENSE
+  voucherHeadId      Int?      @map("voucher_head_id")
+  voucherHeadName    String?   @map("voucher_head_name")
+  amount             Decimal   @db.Decimal(18, 2)
+  originalAmount     Decimal?  @map("original_amount") @db.Decimal(18, 2)
+  paymentMethod      String    @default("Bank Transfer") @map("payment_method")
+  transactionDate    DateTime  @default(now()) @map("transaction_date")
+  referenceNo        String?   @map("reference_no")
+  description        String?   @db.Text
+  payeeVendor        String?   @map("payee_vendor")
+  attachmentUrl      String?   @map("attachment_url") @db.Text
+  sessionId          Int?      @map("session_id")
+  termId             Int?      @map("term_id")
+  financialAccountId Int?      @map("financial_account_id")
+  glAccountId        Int?      @map("gl_account_id")
+  isThirdPartyTrust  Boolean   @default(false) @map("is_third_party_trust")
+  status             String    @default("POSTED") // POSTED | AMENDED | VOIDED | PENDING_APPROVAL | REJECTED | REVERSED
+  approvalStatus     String    @default("POSTED") @map("approval_status") // DRAFT | PENDING_APPROVAL | APPROVED | REJECTED | POSTED | REVERSED
+  createdBy          Int?      @map("created_by")
+  approvedBy         Int?      @map("approved_by")
+  approvedAt         DateTime? @map("approved_at")
+  rejectionReason    String?   @map("rejection_reason") @db.Text
+  journalEntryId     Int?      @map("journal_entry_id")
+  reversalJournalId  Int?      @map("reversal_journal_id")
+  amendmentNote      String?   @map("amendment_note") @db.Text
+  amendedAt          DateTime? @map("amended_at")
+  voidedAt           DateTime? @map("voided_at")
+  voidReason         String?   @map("void_reason") @db.Text
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime? @updatedAt @map("updated_at")
 
   branch Branch @relation(fields: [branchId], references: [id])
 
   @@index([branchId, type])
   @@index([branchId, status])
+  @@index([branchId, transactionDate])
+  @@index([branchId, approvalStatus])
   @@map("office_transactions")
 }
 
@@ -2728,6 +2792,301 @@ model StaffMessage {
   createdAt        DateTime? @default(now()) @map("created_at")
 
   @@map("staff_messages")
+}
+
+// =============================================================================
+// SCHOOL ACCOUNTING, DOUBLE-ENTRY LEDGER, RECONCILIATION & FINANCIAL CONTROLS
+// =============================================================================
+
+model ChartOfAccount {
+  id                Int       @id @default(autoincrement())
+  branchId          Int       @map("branch_id")
+  code              String
+  name              String
+  accountType       String    @map("account_type") // ASSET | LIABILITY | EQUITY | INCOME | EXPENSE
+  subType           String?   @map("sub_type")     // CASH | BANK | GATEWAY | RECEIVABLE | INVENTORY | FIXED_ASSET | PAYABLE | TRUST_LIABILITY | OPENING_EQUITY | RETAINED_SURPLUS | CONTRA_INCOME
+  categoryGroup     String?   @map("category_group")
+  description       String?   @db.Text
+  parentId          Int?      @map("parent_id")
+  normalBalance     String    @default("DEBIT") @map("normal_balance") // DEBIT | CREDIT
+  isSystem          Boolean   @default(false) @map("is_system")
+  isControlAccount  Boolean   @default(false) @map("is_control_account")
+  isThirdPartyTrust Boolean   @default(false) @map("is_third_party_trust")
+  active            Boolean   @default(true)
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime? @updatedAt @map("updated_at")
+
+  branch            Branch             @relation(fields: [branchId], references: [id])
+  parent            ChartOfAccount?    @relation("ChartOfAccountHierarchy", fields: [parentId], references: [id])
+  children          ChartOfAccount[]   @relation("ChartOfAccountHierarchy")
+  journalLines      JournalLine[]
+  financialAccounts FinancialAccount[]
+
+  @@unique([branchId, code])
+  @@index([branchId, accountType])
+  @@index([branchId, active])
+  @@map("chart_of_accounts")
+}
+
+model FinancialAccount {
+  id                 Int       @id @default(autoincrement())
+  branchId           Int       @map("branch_id")
+  name               String
+  accountType        String    @default("BANK") @map("account_type") // CASH | BANK | PAYMENT_GATEWAY
+  bankName           String?   @map("bank_name")
+  accountName        String?   @map("account_name")
+  accountNumber      String?   @map("account_number")
+  branchName         String?   @map("branch_name")
+  sortCode           String?   @map("sort_code")
+  swiftCode          String?   @map("swift_code")
+  currency           String    @default("NGN")
+  glAccountId        Int       @map("gl_account_id")
+  openingBalance     Decimal   @default(0) @map("opening_balance") @db.Decimal(18, 2)
+  openingBalanceDate DateTime? @map("opening_balance_date")
+  isDefault          Boolean   @default(false) @map("is_default")
+  active             Boolean   @default(true)
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime? @updatedAt @map("updated_at")
+
+  branch             Branch              @relation(fields: [branchId], references: [id])
+  glAccount          ChartOfAccount      @relation(fields: [glAccountId], references: [id])
+  statementLines     BankStatementLine[]
+
+  @@index([branchId, accountType])
+  @@index([branchId, active])
+  @@map("financial_accounts")
+}
+
+model JournalEntry {
+  id              Int       @id @default(autoincrement())
+  branchId        Int       @map("branch_id")
+  entryNo         String    @map("entry_no")
+  entryDate       DateTime  @default(now()) @map("entry_date")
+  sessionId       Int?      @map("session_id")
+  termId          Int?      @map("term_id")
+  sourceType      String    @map("source_type") // FEE_INVOICE | FEE_PAYMENT | FEE_DISCOUNT | FEE_WAIVER | FEE_REFUND | OTHER_INCOME | EXPENSE | OPENING_BALANCE | MANUAL_JOURNAL | REVERSAL | PAYROLL
+  sourceId        Int?      @map("source_id")
+  reference       String?   @map("reference")
+  description     String    @db.Text
+  status          String    @default("POSTED") // DRAFT | PENDING_APPROVAL | POSTED | REVERSED | REJECTED
+  reversedEntryId Int?      @map("reversed_entry_id")
+  reversalReason  String?   @map("reversal_reason") @db.Text
+  createdBy       Int?      @map("created_by")
+  approvedBy      Int?      @map("approved_by")
+  approvedAt      DateTime? @map("approved_at")
+  postedAt        DateTime? @map("posted_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime? @updatedAt @map("updated_at")
+
+  branch Branch        @relation(fields: [branchId], references: [id])
+  lines  JournalLine[]
+
+  @@unique([branchId, entryNo])
+  @@index([branchId, entryDate])
+  @@index([branchId, sourceType, sourceId])
+  @@index([branchId, status])
+  @@index([branchId, sessionId, termId])
+  @@map("journal_entries")
+}
+
+model JournalLine {
+  id                   Int       @id @default(autoincrement())
+  journalEntryId       Int       @map("journal_entry_id")
+  branchId             Int       @map("branch_id")
+  accountId            Int       @map("account_id")
+  debit                Decimal   @default(0) @db.Decimal(18, 2)
+  credit               Decimal   @default(0) @db.Decimal(18, 2)
+  memo                 String?   @db.Text
+  studentId            Int?      @map("student_id")
+  classId              Int?      @map("class_id")
+  feeGroupId           Int?      @map("fee_group_id")
+  payerPayee           String?   @map("payer_payee")
+  paymentMethod        String?   @map("payment_method")
+  financialAccountId   Int?      @map("financial_account_id")
+  reconciliationStatus String    @default("UNRECONCILED") @map("reconciliation_status") // UNRECONCILED | RECONCILED
+  reconciledAt         DateTime? @map("reconciled_at")
+  createdAt            DateTime  @default(now()) @map("created_at")
+
+  journalEntry JournalEntry   @relation(fields: [journalEntryId], references: [id], onDelete: Cascade)
+  branch       Branch         @relation(fields: [branchId], references: [id])
+  account      ChartOfAccount @relation(fields: [accountId], references: [id])
+
+  @@index([journalEntryId])
+  @@index([branchId, accountId])
+  @@index([branchId, financialAccountId])
+  @@index([branchId, studentId])
+  @@map("journal_lines")
+}
+
+model FeeRefund {
+  id                 Int       @id @default(autoincrement())
+  branchId           Int       @map("branch_id")
+  reference          String
+  invoiceId          Int       @map("invoice_id")
+  paymentId          Int?      @map("payment_id")
+  studentId          Int       @map("student_id")
+  amount             Decimal   @db.Decimal(18, 2)
+  method             String    @default("Bank Transfer")
+  financialAccountId Int?      @map("financial_account_id")
+  reason             String    @db.Text
+  status             String    @default("POSTED") // PENDING_APPROVAL | APPROVED | POSTED | REJECTED | REVERSED
+  journalEntryId     Int?      @map("journal_entry_id")
+  reversalJournalId  Int?      @map("reversal_journal_id")
+  createdBy          Int?      @map("created_by")
+  approvedBy         Int?      @map("approved_by")
+  approvedAt         DateTime? @map("approved_at")
+  refundDate         DateTime  @default(now()) @map("refund_date")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime? @updatedAt @map("updated_at")
+
+  branch  Branch  @relation(fields: [branchId], references: [id])
+  invoice Invoice @relation(fields: [invoiceId], references: [id])
+
+  @@unique([branchId, reference])
+  @@index([branchId, invoiceId])
+  @@index([branchId, status])
+  @@map("fee_refunds")
+}
+
+model FeeAdjustment {
+  id                 Int       @id @default(autoincrement())
+  branchId           Int       @map("branch_id")
+  reference          String
+  invoiceId          Int       @map("invoice_id")
+  studentId          Int       @map("student_id")
+  adjustmentType     String    @map("adjustment_type") // DISCOUNT | WAIVER | CORRECTION
+  amount             Decimal   @db.Decimal(18, 2)
+  reason             String    @db.Text
+  status             String    @default("POSTED") // PENDING_APPROVAL | POSTED | REJECTED | REVERSED
+  journalEntryId     Int?      @map("journal_entry_id")
+  reversalJournalId  Int?      @map("reversal_journal_id")
+  createdBy          Int?      @map("created_by")
+  approvedBy         Int?      @map("approved_by")
+  approvedAt         DateTime? @map("approved_at")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime? @updatedAt @map("updated_at")
+
+  branch  Branch  @relation(fields: [branchId], references: [id])
+  invoice Invoice @relation(fields: [invoiceId], references: [id])
+
+  @@unique([branchId, reference])
+  @@index([branchId, invoiceId])
+  @@map("fee_adjustments")
+}
+
+model BankStatementLine {
+  id                   Int       @id @default(autoincrement())
+  branchId             Int       @map("branch_id")
+  financialAccountId   Int       @map("financial_account_id")
+  batchId              String?   @map("batch_id")
+  statementDate        DateTime  @map("statement_date")
+  reference            String?
+  description          String    @db.Text
+  moneyIn              Decimal   @default(0) @map("money_in") @db.Decimal(18, 2)
+  moneyOut             Decimal   @default(0) @map("money_out") @db.Decimal(18, 2)
+  statementBalance     Decimal?  @map("statement_balance") @db.Decimal(18, 2)
+  matchStatus          String    @default("UNMATCHED") @map("match_status") // UNMATCHED | MATCHED | DUPLICATE | OUTSTANDING
+  matchedJournalLineId Int?      @map("matched_journal_line_id")
+  reconciledBy         Int?      @map("reconciled_by")
+  reconciledAt         DateTime? @map("reconciled_at")
+  notes                String?   @db.Text
+  createdAt            DateTime  @default(now()) @map("created_at")
+
+  branch           Branch           @relation(fields: [branchId], references: [id])
+  financialAccount FinancialAccount @relation(fields: [financialAccountId], references: [id])
+
+  @@index([branchId, financialAccountId, statementDate])
+  @@index([branchId, matchStatus])
+  @@map("bank_statement_lines")
+}
+
+model AccountingPeriod {
+  id           Int       @id @default(autoincrement())
+  branchId     Int       @map("branch_id")
+  name         String
+  sessionId    Int?      @map("session_id")
+  termId       Int?      @map("term_id")
+  startDate    DateTime  @map("start_date")
+  endDate      DateTime  @map("end_date")
+  status       String    @default("OPEN") // OPEN | CLOSED
+  closedBy     Int?      @map("closed_by")
+  closedAt     DateTime? @map("closed_at")
+  reopenedBy   Int?      @map("reopened_by")
+  reopenedAt   DateTime? @map("reopened_at")
+  reopenReason String?   @map("reopen_reason") @db.Text
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime? @updatedAt @map("updated_at")
+
+  branch Branch @relation(fields: [branchId], references: [id])
+
+  @@index([branchId, status])
+  @@index([branchId, startDate, endDate])
+  @@map("accounting_periods")
+}
+
+model FinanceSettings {
+  id                       Int       @id @default(autoincrement())
+  branchId                 Int       @unique @map("branch_id")
+  requireExpenseApproval   Boolean   @default(false) @map("require_expense_approval")
+  expenseApprovalThreshold Decimal   @default(0) @map("expense_approval_threshold") @db.Decimal(18, 2)
+  requireRefundApproval    Boolean   @default(false) @map("require_refund_approval")
+  requireJournalApproval   Boolean   @default(false) @map("require_journal_approval")
+  accountingBasis          String    @default("ACCRUAL") @map("accounting_basis")
+  defaultCurrency          String    @default("NGN") @map("default_currency")
+  createdAt                DateTime  @default(now()) @map("created_at")
+  updatedAt                DateTime? @updatedAt @map("updated_at")
+
+  branch Branch @relation(fields: [branchId], references: [id])
+
+  @@map("finance_settings")
+}
+
+model FinancePermission {
+  id                     Int       @id @default(autoincrement())
+  branchId               Int       @map("branch_id")
+  userId                 Int       @map("user_id")
+  canViewReports         Boolean   @default(false) @map("can_view_reports")
+  canCollectFees         Boolean   @default(false) @map("can_collect_fees")
+  canManageFees          Boolean   @default(false) @map("can_manage_fees")
+  canRecordIncomeExpense Boolean   @default(false) @map("can_record_income_expense")
+  canApproveTransactions Boolean   @default(false) @map("can_approve_transactions")
+  canPostJournals        Boolean   @default(false) @map("can_post_journals")
+  canReconcile           Boolean   @default(false) @map("can_reconcile")
+  canClosePeriods        Boolean   @default(false) @map("can_close_periods")
+  canManagePermissions   Boolean   @default(false) @map("can_manage_permissions")
+  grantedBy              Int?      @map("granted_by")
+  grantedAt              DateTime  @default(now()) @map("granted_at")
+  revokedBy              Int?      @map("revoked_by")
+  revokedAt              DateTime? @map("revoked_at")
+  updatedAt              DateTime? @updatedAt @map("updated_at")
+
+  branch Branch @relation(fields: [branchId], references: [id])
+
+  @@unique([branchId, userId])
+  @@index([branchId])
+  @@map("finance_permissions")
+}
+
+model FinanceAuditLog {
+  id           Int      @id @default(autoincrement())
+  branchId     Int      @map("branch_id")
+  actorId      Int?     @map("actor_id")
+  actorName    String   @map("actor_name")
+  actorRole    Int?     @map("actor_role")
+  action       String
+  entityType   String   @map("entity_type")
+  entityId     String?  @map("entity_id")
+  reference    String?
+  reason       String?  @db.Text
+  metadataJson String?  @map("metadata_json") @db.Text
+  ipAddress    String?  @map("ip_address")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  branch Branch @relation(fields: [branchId], references: [id])
+
+  @@index([branchId, createdAt])
+  @@index([branchId, entityType, entityId])
+  @@map("finance_audit_logs")
 }
 
 

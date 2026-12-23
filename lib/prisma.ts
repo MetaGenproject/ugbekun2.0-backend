@@ -65,7 +65,14 @@ if (process.env.NODE_ENV !== 'production') {
 const adapter = new PrismaPg(pool);
 
 export const prisma: PrismaClient =
-  global.__prismaInstance || new PrismaClient({ adapter });
+  global.__prismaInstance ||
+  new PrismaClient({
+    adapter,
+    transactionOptions: {
+      maxWait: 20_000,
+      timeout: 30_000,
+    },
+  });
 
 if (process.env.NODE_ENV !== 'production') {
   global.__prismaInstance = prisma;

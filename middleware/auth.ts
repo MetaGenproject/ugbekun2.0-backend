@@ -196,6 +196,42 @@ export async function requireBranchAdmin(req: Request, res: Response, next: Next
       return;
     }
 
+    // Role 4 (Accountant/Bursar) or staff with delegated FinancePermission:
+    // Allow access to /finances, /accounting, and read-only /classes, /sessions, /students lookups needed by billing
+    const reqUrlForFinance = req.originalUrl || req.url || '';
+    const isFinanceOrLookupRoute =
+      reqUrlForFinance.includes('/finances') ||
+      reqUrlForFinance.includes('/accounting') ||
+      (req.method === 'GET' &&
+        (reqUrlForFinance.includes('/classes') ||
+          reqUrlForFinance.includes('/sessions') ||
+          reqUrlForFinance.includes('/students') ||
+          reqUrlForFinance.includes('/settings')));
+
+    if ((decoded.role === 4 || decoded.role === 3 || decoded.role === 8 || decoded.role === 12 || decoded.role === 13) && isFinanceOrLookupRoute) {
+      const userIdNum = Number(decoded.sub || decoded.id);
+      let branchId = await resolveBranchForAdmin(decoded);
+      if (branchId && !(await isBranchActive(branchId))) {
+        res.status(403).json({ success: false, code: 'SCHOOL_DEACTIVATED', message: DEACTIVATED_SCHOOL_MESSAGE });
+        return;
+      }
+
+      if (branchId) {
+        const { resolveUserFinancePermissions } = await import('./financeAuth');
+        const perms = await resolveUserFinancePermissions(branchId, userIdNum, Number(decoded.role));
+        if (perms.hasAnyFinanceAccess) {
+          req.user = decoded;
+          req.userId = userIdNum;
+          req.adminId = userIdNum;
+          req.userRole = decoded.role;
+          req.branchId = branchId;
+          (req as any).financePermissions = perms;
+          next();
+          return;
+        }
+      }
+    }
+
     // Role 3 (Teacher): Allow report card and commentary management for assigned classrooms
     const reqUrl = req.originalUrl || req.url || '';
     const isReportCardRoute =

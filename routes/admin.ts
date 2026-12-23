@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import multer from 'multer';
 import { requireBranchAdmin } from '../middleware/auth';
+import { requireFinanceAccess } from '../middleware/financeAuth';
 
 // Domain Controllers
 import {
@@ -310,7 +311,52 @@ import {
   voidOfficeTransaction,
   getSchoolBank,
   updateSchoolBank,
+  reversePaymentController,
+  createFeeRefundController,
+  createFeeAdjustmentController,
+  getLegacyFeesForReview,
+  assignLegacyFeeTermSession,
+  syncLedgerBackfillController,
 } from '../controllers/admin/adminFinanceController';
+
+import {
+  getAccountingDashboard,
+  getChartOfAccounts,
+  createChartOfAccount,
+  updateChartOfAccount,
+  archiveChartOfAccount,
+  getFinancialAccounts,
+  createFinancialAccount,
+  updateFinancialAccount,
+  postOpeningBalance,
+  getJournalEntries,
+  createManualJournal,
+  reverseManualJournal,
+  getPendingApprovals,
+  approveOfficeTransaction,
+  rejectOfficeTransaction,
+  approveFeeRefund,
+  rejectFeeRefund,
+  approveManualJournal,
+  getBankReconciliation,
+  importBankStatementLines,
+  matchReconciliationLine,
+  getAccountingPeriods,
+  createAccountingPeriod,
+  closeAccountingPeriod,
+  reopenAccountingPeriod,
+  getFinanceSettings,
+  updateFinanceSettings,
+  getMyFinancePermissions,
+  getFinancePermissions,
+  upsertFinancePermission,
+  revokeFinancePermission,
+  getFinanceAuditLogs,
+  getFinancialReport,
+  exportFinancialReport,
+  getTransactionDetail,
+  runManualLedgerSync,
+} from '../controllers/admin/adminAccountingController';
 
 import {
   getEvents,
@@ -686,51 +732,106 @@ router.get('/report-cards/position-settings', getReportCardPositionSettings);
 router.post('/report-cards/position-settings', saveReportCardPositionSettings);
 
 // ============================================================================
-// 8. FINANCES, INVOICES, PAYMENTS, VOUCHERS & BANK
+// 8. FINANCES, INVOICES, PAYMENTS, VOUCHERS, BANK & DOUBLE-ENTRY ACCOUNTING
 // ============================================================================
-router.get('/finances/overview', getFinanceOverview);
-router.get('/finances/fee-types', getFeeTypes);
-router.post('/finances/fee-types', createFeeType);
-router.put('/finances/fee-types/:id', updateFeeType);
-router.delete('/finances/fee-types/:id', deleteFeeType);
-router.post('/finances/fee-types/bulk', bulkCreateFeeTypes);
-router.get('/finances/fee-assignments', getFeeAssignments);
-router.post('/finances/fee-assignments', saveFeeAssignments);
-router.get('/finances/invoices/batch-preview', previewBatchInvoices);
-router.post('/finances/invoices/batch-preview', previewBatchInvoices);
-router.post('/finances/invoices/batch-generate', generateBatchInvoices);
-router.post('/finances/invoices/bulk', generateBatchInvoices);
-router.get('/finances/invoices/:id/pdf', getSingleInvoicePdf);
-router.get('/finances/invoices/batch-pdf', getBatchInvoicesPdf);
-router.get('/finances/invoices', getInvoices);
-router.post('/finances/invoices', createInvoice);
-router.delete('/finances/invoices/:id', deleteInvoice);
-router.post('/finances/payments', recordInvoicePayment);
-router.delete('/finances/payments/:id', deleteInvoicePayment);
-router.get('/finances/recent-payments', getRecentPayments);
-router.get('/finances/student-fee-summaries', getStudentFeeSummaries);
-router.get('/finances/export/csv', exportFinanceCsv);
-router.get('/finances/export/pdf', exportFinancePdf);
-router.get('/finances/fee-groups', getFeeGroups);
-router.post('/finances/fee-groups', createFeeGroup);
-router.put('/finances/fee-groups/:id', updateFeeGroup);
-router.delete('/finances/fee-groups/:id', deleteFeeGroup);
-router.post('/finances/fee-groups/:id/allocate', allocateFeeGroup);
-router.post('/finances/bulk-dues-post', bulkDuesPost);
-router.post('/finances/bulk-payments-post', bulkPaymentsPost);
-router.post('/finances/send-parent-reminder', sendParentReminder);
-router.get('/finances/reports/collections', getCollectionsReport);
-router.get('/finances/voucher-heads', getVoucherHeads);
-router.post('/finances/voucher-heads', createVoucherHead);
-router.put('/finances/voucher-heads/:id', updateVoucherHead);
-router.post('/finances/voucher-heads/:id/archive', archiveVoucherHead);
-router.get('/finances/office-transactions', getOfficeTransactions);
-router.post('/finances/office-transactions', createOfficeTransaction);
-router.put('/finances/office-transactions/:id', updateOfficeTransaction);
-router.post('/finances/office-transactions/:id/void', voidOfficeTransaction);
-router.get('/finances/school-bank', getSchoolBank);
-router.post('/finances/school-bank', updateSchoolBank);
-router.put('/finances/school-bank', updateSchoolBank);
+router.get('/finances/overview', requireFinanceAccess('canViewReports'), getFinanceOverview);
+router.get('/finances/fee-types', requireFinanceAccess(), getFeeTypes);
+router.post('/finances/fee-types', requireFinanceAccess('canManageFees'), createFeeType);
+router.put('/finances/fee-types/:id', requireFinanceAccess('canManageFees'), updateFeeType);
+router.delete('/finances/fee-types/:id', requireFinanceAccess('canManageFees'), deleteFeeType);
+router.post('/finances/fee-types/bulk', requireFinanceAccess('canManageFees'), bulkCreateFeeTypes);
+router.get('/finances/fee-assignments', requireFinanceAccess(), getFeeAssignments);
+router.post('/finances/fee-assignments', requireFinanceAccess('canManageFees'), saveFeeAssignments);
+router.get('/finances/invoices/batch-preview', requireFinanceAccess('canManageFees'), previewBatchInvoices);
+router.post('/finances/invoices/batch-preview', requireFinanceAccess('canManageFees'), previewBatchInvoices);
+router.post('/finances/invoices/batch-generate', requireFinanceAccess('canManageFees'), generateBatchInvoices);
+router.post('/finances/invoices/bulk', requireFinanceAccess('canManageFees'), generateBatchInvoices);
+router.get('/finances/invoices/:id/pdf', requireFinanceAccess(), getSingleInvoicePdf);
+router.get('/finances/invoices/batch-pdf', requireFinanceAccess(), getBatchInvoicesPdf);
+router.get('/finances/invoices', requireFinanceAccess(), getInvoices);
+router.post('/finances/invoices', requireFinanceAccess('canManageFees'), createInvoice);
+router.delete('/finances/invoices/:id', requireFinanceAccess('canManageFees'), deleteInvoice);
+router.post('/finances/invoices/:id/void', requireFinanceAccess('canManageFees'), deleteInvoice);
+router.post('/finances/payments', requireFinanceAccess('canCollectFees'), recordInvoicePayment);
+router.post('/finances/payments/:id/reverse', requireFinanceAccess('canCollectFees'), reversePaymentController);
+router.delete('/finances/payments/:id', requireFinanceAccess('canCollectFees'), deleteInvoicePayment);
+router.post('/finances/refunds', requireFinanceAccess('canCollectFees'), createFeeRefundController);
+router.post('/finances/adjustments', requireFinanceAccess('canManageFees'), createFeeAdjustmentController);
+router.get('/finances/recent-payments', requireFinanceAccess(), getRecentPayments);
+router.get('/finances/student-fee-summaries', requireFinanceAccess(), getStudentFeeSummaries);
+router.get('/finances/export/csv', requireFinanceAccess('canViewReports'), exportFinanceCsv);
+router.get('/finances/export/pdf', requireFinanceAccess('canViewReports'), exportFinancePdf);
+router.get('/finances/fee-groups', requireFinanceAccess(), getFeeGroups);
+router.post('/finances/fee-groups', requireFinanceAccess('canManageFees'), createFeeGroup);
+router.put('/finances/fee-groups/:id', requireFinanceAccess('canManageFees'), updateFeeGroup);
+router.delete('/finances/fee-groups/:id', requireFinanceAccess('canManageFees'), deleteFeeGroup);
+router.post('/finances/fee-groups/:id/allocate', requireFinanceAccess('canManageFees'), allocateFeeGroup);
+router.post('/finances/bulk-dues-post', requireFinanceAccess('canManageFees'), bulkDuesPost);
+router.post('/finances/bulk-payments-post', requireFinanceAccess('canCollectFees'), bulkPaymentsPost);
+router.post('/finances/send-parent-reminder', requireFinanceAccess('canCollectFees'), sendParentReminder);
+router.get('/finances/reports/collections', requireFinanceAccess('canViewReports'), getCollectionsReport);
+router.get('/finances/voucher-heads', requireFinanceAccess(), getVoucherHeads);
+router.post('/finances/voucher-heads', requireFinanceAccess('canRecordIncomeExpense'), createVoucherHead);
+router.put('/finances/voucher-heads/:id', requireFinanceAccess('canRecordIncomeExpense'), updateVoucherHead);
+router.post('/finances/voucher-heads/:id/archive', requireFinanceAccess('canRecordIncomeExpense'), archiveVoucherHead);
+router.get('/finances/office-transactions', requireFinanceAccess(), getOfficeTransactions);
+router.post('/finances/office-transactions', requireFinanceAccess('canRecordIncomeExpense'), createOfficeTransaction);
+router.put('/finances/office-transactions/:id', requireFinanceAccess('canRecordIncomeExpense'), updateOfficeTransaction);
+router.post('/finances/office-transactions/:id/void', requireFinanceAccess('canRecordIncomeExpense'), voidOfficeTransaction);
+router.get('/finances/school-bank', requireFinanceAccess(), getSchoolBank);
+router.post('/finances/school-bank', requireFinanceAccess('canRecordIncomeExpense'), updateSchoolBank);
+router.put('/finances/school-bank', requireFinanceAccess('canRecordIncomeExpense'), updateSchoolBank);
+router.get('/finances/legacy-review', requireFinanceAccess('canManageFees'), getLegacyFeesForReview);
+router.post('/finances/legacy-review/assign', requireFinanceAccess('canManageFees'), assignLegacyFeeTermSession);
+router.post('/finances/sync-ledger', requireFinanceAccess('canPostJournals'), syncLedgerBackfillController);
+
+// Double-Entry Accounting, Controls, Reconciliation, 8 Reports & Exports
+router.get('/accounting/my-permissions', requireFinanceAccess(), getMyFinancePermissions);
+router.get('/accounting/dashboard', requireFinanceAccess('canViewReports'), getAccountingDashboard);
+router.post('/accounting/sync-ledger', requireFinanceAccess('canPostJournals'), runManualLedgerSync);
+
+router.get('/accounting/coa', requireFinanceAccess(), getChartOfAccounts);
+router.post('/accounting/coa', requireFinanceAccess('canPostJournals'), createChartOfAccount);
+router.put('/accounting/coa/:id', requireFinanceAccess('canPostJournals'), updateChartOfAccount);
+router.post('/accounting/coa/:id/archive', requireFinanceAccess('canPostJournals'), archiveChartOfAccount);
+
+router.get('/accounting/financial-accounts', requireFinanceAccess(), getFinancialAccounts);
+router.post('/accounting/financial-accounts', requireFinanceAccess('canPostJournals'), createFinancialAccount);
+router.put('/accounting/financial-accounts/:id', requireFinanceAccess('canPostJournals'), updateFinancialAccount);
+router.post('/accounting/opening-balances', requireFinanceAccess('canPostJournals'), postOpeningBalance);
+
+router.get('/accounting/journals', requireFinanceAccess('canViewReports'), getJournalEntries);
+router.post('/accounting/journals', requireFinanceAccess('canPostJournals'), createManualJournal);
+router.post('/accounting/journals/:id/reverse', requireFinanceAccess('canPostJournals'), reverseManualJournal);
+router.post('/accounting/journals/:id/approve', requireFinanceAccess('canApproveTransactions'), approveManualJournal);
+
+router.get('/accounting/approvals', requireFinanceAccess('canApproveTransactions'), getPendingApprovals);
+router.post('/accounting/approvals/office-transactions/:id/approve', requireFinanceAccess('canApproveTransactions'), approveOfficeTransaction);
+router.post('/accounting/approvals/office-transactions/:id/reject', requireFinanceAccess('canApproveTransactions'), rejectOfficeTransaction);
+router.post('/accounting/approvals/refunds/:id/approve', requireFinanceAccess('canApproveTransactions'), approveFeeRefund);
+router.post('/accounting/approvals/refunds/:id/reject', requireFinanceAccess('canApproveTransactions'), rejectFeeRefund);
+
+router.get('/accounting/reconciliation', requireFinanceAccess('canViewReports'), getBankReconciliation);
+router.post('/accounting/reconciliation/import', requireFinanceAccess('canReconcile'), importBankStatementLines);
+router.post('/accounting/reconciliation/lines/:id/match', requireFinanceAccess('canReconcile'), matchReconciliationLine);
+
+router.get('/accounting/periods', requireFinanceAccess('canViewReports'), getAccountingPeriods);
+router.post('/accounting/periods', requireFinanceAccess('canClosePeriods'), createAccountingPeriod);
+router.post('/accounting/periods/:id/close', requireFinanceAccess('canClosePeriods'), closeAccountingPeriod);
+router.post('/accounting/periods/:id/reopen', requireFinanceAccess('canClosePeriods'), reopenAccountingPeriod);
+
+router.get('/accounting/settings', requireFinanceAccess('canViewReports'), getFinanceSettings);
+router.put('/accounting/settings', requireFinanceAccess('canClosePeriods'), updateFinanceSettings);
+
+router.get('/accounting/permissions', requireFinanceAccess('canManagePermissions'), getFinancePermissions);
+router.post('/accounting/permissions', requireFinanceAccess('canManagePermissions'), upsertFinancePermission);
+router.delete('/accounting/permissions/:userId', requireFinanceAccess('canManagePermissions'), revokeFinancePermission);
+
+router.get('/accounting/audit-logs', requireFinanceAccess('canViewReports'), getFinanceAuditLogs);
+
+router.get('/accounting/reports/transactions/:sourceType/:sourceId', requireFinanceAccess('canViewReports'), getTransactionDetail);
+router.get('/accounting/reports/:reportType/export', requireFinanceAccess('canViewReports'), exportFinancialReport);
+router.get('/accounting/reports/:reportType', requireFinanceAccess('canViewReports'), getFinancialReport);
 
 // ============================================================================
 // 9. EVENTS, SETTINGS, INVENTORY, MYEDURIDE, LANDING PAGE CMS & DOMAINS
