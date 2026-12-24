@@ -496,6 +496,278 @@ export async function assignFeeGroupToClassesAndStudents(
     }
   }, { maxWait: 20000, timeout: 30000 });
 
+  // 1b. Handle REMOVED classes and RETIRED fee types cleanly on existing invoices
+  let invoicesVoided = 0;
+  let itemsRemoved = 0;
+  let preservedPaidInvoices = 0;
+
+  if (removedClassIds.length > 0 || retiredTypeIds.length > 0) {
+    const termLabelForCleanup = getTermLabel(validTermId);
+    const now = new Date();
+    const [coaRowsCleanup, allBranchFeeTypes] = await Promise.all([
+      prisma.chartOfAccount.findMany({ where: { branchId }, select: { id: true, code: true } }),
+      prisma.feeType.findMany({ where: { branchId }, select: { id: true, name: true, incomeAccountId: true, isThirdPartyTrust: true } }),
+    ]);
+    const coaMapCleanup = new Map<string, number>(coaRowsCleanup.map((a: any) => [a.code, a.id]));
+    const receivableIdCleanup = coaMapCleanup.get('1100');
+    const feeTypeMetaMap = new Map<number, any>(allBranchFeeTypes.map((ft: any) => [ft.id, ft]));
+
+    const resolveItemIncomeAcc = (item: any): number => {
+      const ft = item.feeTypeId ? feeTypeMetaMap.get(item.feeTypeId) : null;
+      return (
+        ft?.incomeAccountId ||
+        coaMapCleanup.get(classifyFeeIncomeAccountCode(ft?.name || item.description || '', Boolean(ft?.isThirdPartyTrust))) ||
+        coaMapCleanup.get('4010')!
+      );
+    };
+
+    // A) Classes removed from this Fee Group -> void unpaid invoices for those classes (preserve paid)
+    if (removedClassIds.length > 0 && receivableIdCleanup) {
+      const removedClassInvs = await prisma.invoice.findMany({
+        where: {
+          branchId,
+          sessionId: Number(sessionId),
+          status: { not: 'voided' },
+          classId: { in: removedClassIds },
+          OR: [{ termId: validTermId }, { termId: null, termLabel: termLabelForCleanup }],
+          ...(feeGroupId ? { feeGroupId } : {}),
+        },
+        include: {
+          items: { where: { active: true } },
+          payments: { where: { status: 'SUCCESSFUL' } },
+          student: { select: { firstName: true, lastName: true } },
+        },
+      });
+
+      const affectedTypeSet = new Set([...typeIds, ...previousTypeIds]);
+      for (const inv of removedClassInvs) {
+        const hasPayments = Number(inv.paidAmount || 0) > 0 || (inv.payments || []).length > 0;
+        if (hasPayments) {
+          preservedPaidInvoices++;
+          continue;
+        }
+        const removableItems = (inv.items || []).filter((it: any) =>
+          feeGroupId
+            ? it.feeGroupId === feeGroupId || affectedTypeSet.has(it.feeTypeId)
+            : affectedTypeSet.has(it.feeTypeId)
+        );
+        if (removableItems.length === 0) continue;
+
+        const removedMinor = removableItems.reduce((sum: number, it: any) => sum + toMinor(it.amount), 0);
+        const remainingItems = (inv.items || []).filter((it: any) => !removableItems.some((r: any) => r.id === it.id));
+        const newTotalMinor = remainingItems.reduce((sum: number, it: any) => sum + toMinor(it.amount), 0);
+        const newTotal = fromMinor(newTotalMinor);
+        const shouldVoid = remainingItems.length === 0 || newTotalMinor <= 0;
+
+        await prisma.$transaction(async (tx: any) => {
+          await tx.invoiceItem.updateMany({
+            where: { id: { in: removableItems.map((it: any) => it.id) } },
+            data: { active: false, reversedAt: now },
+          });
+
+          if (shouldVoid) {
+            await tx.invoice.update({
+              where: { id: inv.id },
+              data: {
+                totalAmount: 0,
+                balanceAmount: 0,
+                status: 'voided',
+                voidedAt: now,
+                voidReason: 'Class removed while editing Fee Group',
+              },
+            });
+            invoicesVoided++;
+          } else {
+            const { balanceAmount, status } = computeInvoiceStatus({
+              totalAmount: newTotal,
+              paidAmount: Number(inv.paidAmount || 0),
+              discountAmount: Number(inv.discountAmount || 0),
+              waivedAmount: Number(inv.waivedAmount || 0),
+              refundedAmount: Number(inv.refundedAmount || 0),
+            });
+            await tx.invoice.update({
+              where: { id: inv.id },
+              data: { totalAmount: newTotal, balanceAmount, status },
+            });
+          }
+
+          itemsRemoved += removableItems.length;
+
+          if (removedMinor > 0) {
+            const debitByAcc = new Map<number, number>();
+            for (const it of removableItems) {
+              const m = toMinor(it.amount);
+              if (m <= 0) continue;
+              const accId = resolveItemIncomeAcc(it);
+              debitByAcc.set(accId, (debitByAcc.get(accId) || 0) + m);
+            }
+            const sName = `${inv.student?.firstName || ''} ${inv.student?.lastName || ''}`.trim() || `Student #${inv.studentId}`;
+            const lines: any[] = [];
+            for (const [accId, m] of debitByAcc.entries()) {
+              lines.push({
+                accountId: accId,
+                debit: fromMinor(m),
+                credit: 0,
+                memo: `Fee item reversed (${inv.invoiceNo}) — class removed`,
+                studentId: inv.studentId,
+                classId: inv.classId,
+                feeGroupId: feeGroupId ?? null,
+                payerPayee: sName,
+              });
+            }
+            lines.push({
+              accountId: receivableIdCleanup,
+              debit: 0,
+              credit: fromMinor(removedMinor),
+              memo: `Receivable reversed (${inv.invoiceNo}) — class removed`,
+              studentId: inv.studentId,
+              classId: inv.classId,
+              feeGroupId: feeGroupId ?? null,
+              payerPayee: sName,
+            });
+            await postJournalEntry(tx, {
+              branchId,
+              entryDate: now,
+              sessionId: Number(sessionId),
+              termId: validTermId,
+              sourceType: 'FEE_ADJUSTMENT',
+              sourceId: inv.id,
+              reference: inv.invoiceNo,
+              description: `Class removed from Fee Group — ${inv.invoiceNo} (${sName})`,
+              actor,
+              lines,
+            });
+          }
+        }, { maxWait: 20000, timeout: 30000 });
+      }
+    }
+
+    // B) Fee types unchecked from this Fee Group -> deactivate retired items & adjust totals
+    if (retiredTypeIds.length > 0 && validClassIds.length > 0 && receivableIdCleanup) {
+      const targetInvs = await prisma.invoice.findMany({
+        where: {
+          branchId,
+          sessionId: Number(sessionId),
+          status: { not: 'voided' },
+          classId: { in: validClassIds },
+          OR: [{ termId: validTermId }, { termId: null, termLabel: termLabelForCleanup }],
+          items: { some: { active: true, feeTypeId: { in: retiredTypeIds } } },
+        },
+        include: {
+          items: { where: { active: true } },
+          payments: { where: { status: 'SUCCESSFUL' } },
+          student: { select: { firstName: true, lastName: true } },
+        },
+      });
+
+      const retiredSet = new Set(retiredTypeIds);
+      for (const inv of targetInvs) {
+        const removableItems = (inv.items || []).filter(
+          (it: any) =>
+            retiredSet.has(it.feeTypeId) &&
+            (!feeGroupId || !it.feeGroupId || it.feeGroupId === feeGroupId)
+        );
+        if (removableItems.length === 0) continue;
+
+        const removedMinor = removableItems.reduce((sum: number, it: any) => sum + toMinor(it.amount), 0);
+        const remainingItems = (inv.items || []).filter((it: any) => !removableItems.some((r: any) => r.id === it.id));
+        const newTotalMinor = remainingItems.reduce((sum: number, it: any) => sum + toMinor(it.amount), 0);
+        const paidMinor = toMinor(inv.paidAmount || 0);
+
+        // Protect historical payments: never reduce an invoice total below what was already paid
+        if (paidMinor > 0 && newTotalMinor < paidMinor) {
+          preservedPaidInvoices++;
+          continue;
+        }
+
+        const newTotal = fromMinor(newTotalMinor);
+        const shouldVoid = paidMinor === 0 && (remainingItems.length === 0 || newTotalMinor <= 0);
+
+        await prisma.$transaction(async (tx: any) => {
+          await tx.invoiceItem.updateMany({
+            where: { id: { in: removableItems.map((it: any) => it.id) } },
+            data: { active: false, reversedAt: now },
+          });
+
+          if (shouldVoid) {
+            await tx.invoice.update({
+              where: { id: inv.id },
+              data: {
+                totalAmount: 0,
+                balanceAmount: 0,
+                status: 'voided',
+                voidedAt: now,
+                voidReason: 'All fee items removed while editing Fee Group',
+              },
+            });
+            invoicesVoided++;
+          } else {
+            const { balanceAmount, status } = computeInvoiceStatus({
+              totalAmount: newTotal,
+              paidAmount: Number(inv.paidAmount || 0),
+              discountAmount: Number(inv.discountAmount || 0),
+              waivedAmount: Number(inv.waivedAmount || 0),
+              refundedAmount: Number(inv.refundedAmount || 0),
+            });
+            await tx.invoice.update({
+              where: { id: inv.id },
+              data: { totalAmount: newTotal, balanceAmount, status },
+            });
+            invoicesUpdated++;
+          }
+
+          itemsRemoved += removableItems.length;
+
+          if (removedMinor > 0) {
+            const debitByAcc = new Map<number, number>();
+            for (const it of removableItems) {
+              const m = toMinor(it.amount);
+              if (m <= 0) continue;
+              const accId = resolveItemIncomeAcc(it);
+              debitByAcc.set(accId, (debitByAcc.get(accId) || 0) + m);
+            }
+            const sName = `${inv.student?.firstName || ''} ${inv.student?.lastName || ''}`.trim() || `Student #${inv.studentId}`;
+            const lines: any[] = [];
+            for (const [accId, m] of debitByAcc.entries()) {
+              lines.push({
+                accountId: accId,
+                debit: fromMinor(m),
+                credit: 0,
+                memo: `Fee item removed (${inv.invoiceNo})`,
+                studentId: inv.studentId,
+                classId: inv.classId,
+                feeGroupId: feeGroupId ?? null,
+                payerPayee: sName,
+              });
+            }
+            lines.push({
+              accountId: receivableIdCleanup,
+              debit: 0,
+              credit: fromMinor(removedMinor),
+              memo: `Receivable reduced (${inv.invoiceNo})`,
+              studentId: inv.studentId,
+              classId: inv.classId,
+              feeGroupId: feeGroupId ?? null,
+              payerPayee: sName,
+            });
+            await postJournalEntry(tx, {
+              branchId,
+              entryDate: now,
+              sessionId: Number(sessionId),
+              termId: validTermId,
+              sourceType: 'FEE_ADJUSTMENT',
+              sourceId: inv.id,
+              reference: inv.invoiceNo,
+              description: `Fee item(s) removed from Fee Group — ${inv.invoiceNo} (${sName})`,
+              actor,
+              lines,
+            });
+          }
+        }, { maxWait: 20000, timeout: 30000 });
+      }
+    }
+  }
+
   // 2. Immediately propagate obligations to active students enrolled in assigned classes
   let studentsFound = 0;
   let invoicesCreated = 0;
@@ -979,10 +1251,309 @@ export async function assignFeeGroupToClassesAndStudents(
     studentsFound,
     invoicesCreated,
     invoicesUpdated,
+    invoicesVoided,
     itemsAdded,
+    itemsRemoved,
+    preservedPaidInvoices,
     duplicatesSkipped,
     errors,
   };
+}
+
+/**
+ * Moves a Fee Group's existing invoices (and linked accounting journal entries) IN PLACE
+ * when an admin edits the Fee Group's Academic Term or Session — preventing duplicate
+ * bills per student while preserving all recorded payments, discounts, and receipts.
+ */
+export async function migrateFeeGroupTermOrSession(
+  prisma: any,
+  args: {
+    branchId: number;
+    feeGroupId: number;
+    fromSessionId: number;
+    fromTermId: number;
+    toSessionId: number;
+    toTermId: number;
+    actor?: AuditActor;
+  }
+) {
+  const { branchId, feeGroupId, fromSessionId, fromTermId, toSessionId, toTermId, actor } = args;
+  const fromTermLabel = getTermLabel(fromTermId);
+  const toTermLabel = getTermLabel(toTermId);
+
+  const oldInvoices = await prisma.invoice.findMany({
+    where: {
+      branchId,
+      feeGroupId,
+      sessionId: Number(fromSessionId),
+      status: { not: 'voided' },
+      OR: [{ termId: fromTermId }, { termId: null, termLabel: fromTermLabel }],
+    },
+    include: {
+      payments: true,
+      refunds: true,
+      adjustments: true,
+    },
+  });
+
+  if (oldInvoices.length === 0) {
+    // Still deactivate stale fee assignments on old term
+    await prisma.feeAssignment.updateMany({
+      where: { branchId, feeGroupId, sessionId: Number(fromSessionId), termId: fromTermId, active: true },
+      data: { active: false },
+    });
+    return { invoicesMoved: 0, journalsUpdated: 0, duplicatesVoided: 0 };
+  }
+
+  const studentIds = oldInvoices.map((inv: any) => inv.studentId);
+  const targetExistingInvoices = await prisma.invoice.findMany({
+    where: {
+      branchId,
+      studentId: { in: studentIds },
+      sessionId: Number(toSessionId),
+      status: { not: 'voided' },
+      OR: [{ termId: toTermId }, { termId: null, termLabel: toTermLabel }],
+    },
+    select: { id: true, studentId: true, paidAmount: true },
+  });
+  const targetByStudent = new Map<number, any>(targetExistingInvoices.map((i: any) => [i.studentId, i]));
+
+  const movableInvoices: any[] = [];
+  const journalIdsToUpdate = new Set<number>();
+  const movedInvoiceIds: number[] = [];
+
+  for (const inv of oldInvoices) {
+    const existingTarget = targetByStudent.get(inv.studentId);
+    if (!existingTarget) {
+      movableInvoices.push(inv);
+      movedInvoiceIds.push(inv.id);
+      if (inv.journalEntryId) journalIdsToUpdate.add(inv.journalEntryId);
+      for (const p of inv.payments || []) {
+        if (p.journalEntryId) journalIdsToUpdate.add(p.journalEntryId);
+      }
+      for (const r of inv.refunds || []) {
+        if (r.journalEntryId) journalIdsToUpdate.add(r.journalEntryId);
+      }
+      for (const a of inv.adjustments || []) {
+        if (a.journalEntryId) journalIdsToUpdate.add(a.journalEntryId);
+      }
+    }
+  }
+
+  let journalsUpdated = 0;
+
+  await prisma.$transaction(async (tx: any) => {
+    // Deactivate old-term FeeAssignment rows for this group
+    await tx.feeAssignment.updateMany({
+      where: { branchId, feeGroupId, sessionId: Number(fromSessionId), termId: fromTermId, active: true },
+      data: { active: false },
+    });
+
+    if (movedInvoiceIds.length > 0) {
+      await tx.invoice.updateMany({
+        where: { id: { in: movedInvoiceIds } },
+        data: {
+          sessionId: Number(toSessionId),
+          termId: toTermId,
+          termLabel: toTermLabel,
+        },
+      });
+
+      const jeByIdRes = journalIdsToUpdate.size > 0
+        ? await tx.journalEntry.updateMany({
+            where: { branchId, id: { in: Array.from(journalIdsToUpdate) } },
+            data: { sessionId: Number(toSessionId), termId: toTermId },
+          })
+        : { count: 0 };
+
+      const jeBySourceRes = await tx.journalEntry.updateMany({
+        where: {
+          branchId,
+          sourceType: { in: ['FEE_INVOICE', 'FEE_PAYMENT', 'FEE_ADJUSTMENT', 'FEE_REFUND'] },
+          sourceId: { in: movedInvoiceIds },
+        },
+        data: { sessionId: Number(toSessionId), termId: toTermId },
+      });
+
+      journalsUpdated = Math.max(jeByIdRes.count || 0, jeBySourceRes.count || 0);
+    }
+  }, { maxWait: 20000, timeout: 30000 });
+
+  await recordFinanceAudit(prisma, {
+    branchId,
+    actor,
+    action: 'FEE_GROUP_TERM_MIGRATED',
+    entityType: 'FeeGroup',
+    entityId: feeGroupId,
+    metadata: {
+      fromSessionId,
+      fromTermId,
+      toSessionId,
+      toTermId,
+      invoicesMoved: movedInvoiceIds.length,
+      journalsUpdated,
+    },
+  });
+
+  return {
+    invoicesMoved: movedInvoiceIds.length,
+    journalsUpdated,
+    duplicatesVoided: 0,
+  };
+}
+
+/**
+ * Propagates edits made to a Fee Type (name and/or amount) to all Fee Groups that reference
+ * it and to all active non-voided invoice items (with balanced ledger delta postings).
+ */
+export async function syncFeeTypeEditsToLedger(
+  prisma: any,
+  args: {
+    branchId: number;
+    feeTypeId: number;
+    newName: string;
+    oldAmountMinor: number;
+    newAmountMinor: number;
+    incomeAccountId?: number | null;
+    isThirdPartyTrust?: boolean;
+    actor?: AuditActor;
+  }
+) {
+  const { branchId, feeTypeId, newName, oldAmountMinor, newAmountMinor, incomeAccountId, isThirdPartyTrust, actor } = args;
+  const amountDeltaMinor = newAmountMinor - oldAmountMinor;
+  const now = new Date();
+
+  // 1. Refresh totalAmount on every FeeGroup containing this feeTypeId
+  const branchGroups = await prisma.feeGroup.findMany({ where: { branchId } });
+  const branchTypes = await prisma.feeType.findMany({
+    where: { branchId },
+    select: { id: true, amount: true },
+  });
+  const typeAmtMap = new Map<number, number>(branchTypes.map((t: any) => [t.id, toMinor(t.amount)]));
+
+  for (const grp of branchGroups) {
+    let ids: number[] = [];
+    try {
+      const parsed = JSON.parse(grp.feeTypeIds || '[]');
+      if (Array.isArray(parsed)) ids = parsed.map(Number);
+    } catch {
+      ids = [];
+    }
+    if (!ids.includes(feeTypeId)) continue;
+    const recomputedMinor = ids.reduce((sum, tid) => sum + (typeAmtMap.get(tid) || 0), 0);
+    await prisma.feeGroup.update({
+      where: { id: grp.id },
+      data: { totalAmount: fromMinor(recomputedMinor) },
+    });
+  }
+
+  // 2. Sync active invoice_items referencing this feeTypeId on non-voided invoices
+  const affectedInvoices = await prisma.invoice.findMany({
+    where: {
+      branchId,
+      status: { not: 'voided' },
+      items: { some: { feeTypeId, active: true } },
+    },
+    include: {
+      items: { where: { active: true } },
+      student: { select: { firstName: true, lastName: true } },
+    },
+  });
+
+  if (affectedInvoices.length === 0) {
+    return { invoicesUpdated: 0, skippedPaid: 0 };
+  }
+
+  const coaRows = await prisma.chartOfAccount.findMany({ where: { branchId }, select: { id: true, code: true } });
+  const coaMap = new Map<string, number>(coaRows.map((a: any) => [a.code, a.id]));
+  const receivableId = coaMap.get('1100');
+  const resolvedIncomeAccId =
+    incomeAccountId ||
+    coaMap.get(classifyFeeIncomeAccountCode(newName, Boolean(isThirdPartyTrust))) ||
+    coaMap.get('4010');
+
+  let invoicesUpdated = 0;
+  let skippedPaid = 0;
+
+  for (const inv of affectedInvoices) {
+    const matchingItems = (inv.items || []).filter((it: any) => it.feeTypeId === feeTypeId);
+    if (matchingItems.length === 0) continue;
+
+    // Always keep item description updated
+    if (amountDeltaMinor === 0) {
+      await prisma.invoiceItem.updateMany({
+        where: { id: { in: matchingItems.map((it: any) => it.id) } },
+        data: { description: newName },
+      });
+      invoicesUpdated++;
+      continue;
+    }
+
+    const totalItemDeltaMinor = matchingItems.reduce(
+      (sum: number, it: any) => sum + (newAmountMinor - toMinor(it.amount)),
+      0
+    );
+    const newTotalMinor = toMinor(inv.totalAmount) + totalItemDeltaMinor;
+    const paidMinor = toMinor(inv.paidAmount || 0);
+
+    // Protect over-paid invoices if price was lowered below already-collected amount
+    if (newTotalMinor < 0 || (paidMinor > 0 && newTotalMinor < paidMinor)) {
+      skippedPaid++;
+      continue;
+    }
+
+    const newTotal = fromMinor(newTotalMinor);
+    const { balanceAmount, status } = computeInvoiceStatus({
+      totalAmount: newTotal,
+      paidAmount: Number(inv.paidAmount || 0),
+      discountAmount: Number(inv.discountAmount || 0),
+      waivedAmount: Number(inv.waivedAmount || 0),
+      refundedAmount: Number(inv.refundedAmount || 0),
+    });
+
+    await prisma.$transaction(async (tx: any) => {
+      await tx.invoiceItem.updateMany({
+        where: { id: { in: matchingItems.map((it: any) => it.id) } },
+        data: { description: newName, amount: fromMinor(newAmountMinor) },
+      });
+      await tx.invoice.update({
+        where: { id: inv.id },
+        data: { totalAmount: newTotal, balanceAmount, status },
+      });
+
+      if (totalItemDeltaMinor !== 0 && receivableId && resolvedIncomeAccId) {
+        const absAmt = fromMinor(Math.abs(totalItemDeltaMinor));
+        const sName = `${inv.student?.firstName || ''} ${inv.student?.lastName || ''}`.trim() || `Student #${inv.studentId}`;
+        const lines =
+          totalItemDeltaMinor > 0
+            ? [
+                { accountId: receivableId, debit: absAmt, credit: 0, memo: `Fee rate increase (${newName}) — ${inv.invoiceNo}`, studentId: inv.studentId, classId: inv.classId, feeGroupId: inv.feeGroupId, payerPayee: sName },
+                { accountId: resolvedIncomeAccId, debit: 0, credit: absAmt, memo: `Fee rate increase (${newName}) — ${inv.invoiceNo}`, studentId: inv.studentId, classId: inv.classId, feeGroupId: inv.feeGroupId, payerPayee: sName },
+              ]
+            : [
+                { accountId: resolvedIncomeAccId, debit: absAmt, credit: 0, memo: `Fee rate reduction (${newName}) — ${inv.invoiceNo}`, studentId: inv.studentId, classId: inv.classId, feeGroupId: inv.feeGroupId, payerPayee: sName },
+                { accountId: receivableId, debit: 0, credit: absAmt, memo: `Fee rate reduction (${newName}) — ${inv.invoiceNo}`, studentId: inv.studentId, classId: inv.classId, feeGroupId: inv.feeGroupId, payerPayee: sName },
+              ];
+
+        await postJournalEntry(tx, {
+          branchId,
+          entryDate: now,
+          sessionId: inv.sessionId,
+          termId: inv.termId ?? parseTermId(inv.termLabel),
+          sourceType: 'FEE_ADJUSTMENT',
+          sourceId: inv.id,
+          reference: inv.invoiceNo,
+          description: `Fee Type '${newName}' rate adjusted on ${inv.invoiceNo} (${sName})`,
+          actor,
+          lines,
+        });
+      }
+    }, { maxWait: 20000, timeout: 30000 });
+
+    invoicesUpdated++;
+  }
+
+  return { invoicesUpdated, skippedPaid };
 }
 
 export interface RecordPaymentParams {

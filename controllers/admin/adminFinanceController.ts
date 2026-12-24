@@ -3,6 +3,8 @@ import prisma from '../../lib/prisma';
 import {
   generateInvoice,
   assignFeeGroupToClassesAndStudents,
+  migrateFeeGroupTermOrSession,
+  syncFeeTypeEditsToLedger,
   recordPayment,
   reverseInvoicePayment,
   issueFeeRefund,
@@ -490,12 +492,16 @@ export async function updateFeeType(req: Request, res: Response): Promise<Respon
     const parsedTermId = termId !== undefined || termLabel !== undefined ? parseTermId(termId ?? termLabel) : undefined;
     const parsedSessionId = sessionId !== undefined && sessionId !== '' ? Number(sessionId) : undefined;
 
+    const oldAmountMinor = toMinor(existing.amount);
+    const newAmountMinor = amount !== undefined ? toMinor(amount) : oldAmountMinor;
+    const newName = name ? String(name).trim() : existing.name;
+
     const updated = await prisma.feeType.update({
       where: { id },
       data: {
-        ...(name && { name: String(name).trim() }),
+        ...(name && { name: newName }),
         ...(code && { code: cleanCode }),
-        ...(amount !== undefined && { amount: fromMinor(toMinor(amount)) }),
+        ...(amount !== undefined && { amount: fromMinor(newAmountMinor) }),
         ...(frequency && { frequency }),
         ...(active !== undefined && { active: Boolean(active) }),
         ...(parsedSessionId && Number.isInteger(parsedSessionId) ? { sessionId: parsedSessionId } : {}),
@@ -505,10 +511,28 @@ export async function updateFeeType(req: Request, res: Response): Promise<Respon
       },
     });
 
+    let syncSummary: { invoicesUpdated: number; skippedPaid: number } | null = null;
+    if (newName !== existing.name || newAmountMinor !== oldAmountMinor) {
+      syncSummary = await syncFeeTypeEditsToLedger(prisma, {
+        branchId: branchId!,
+        feeTypeId: id,
+        newName,
+        oldAmountMinor,
+        newAmountMinor,
+        incomeAccountId: updated.incomeAccountId,
+        isThirdPartyTrust: updated.isThirdPartyTrust,
+        actor: getActor(req),
+      });
+    }
+
     return res.json({
       success: true,
-      message: 'Fee type updated successfully.',
+      message:
+        syncSummary && syncSummary.invoicesUpdated > 0
+          ? `Fee type updated and synced to ${syncSummary.invoicesUpdated} student invoice(s).`
+          : 'Fee type updated successfully.',
       data: updated,
+      syncSummary,
     });
   } catch (error: any) {
     console.error('[FINANCES] Update fee type error:', error);
@@ -1974,21 +1998,24 @@ export async function updateFeeGroup(req: Request, res: Response): Promise<Respo
       (existing.termId && resolvedTermId && existing.termId !== resolvedTermId) ||
       (existing.sessionId && resolvedSessionId && existing.sessionId !== resolvedSessionId);
 
-    if (termOrSessionChanged && existing.sessionId && existing.termId) {
-      await prisma.feeAssignment.updateMany({
-        where: {
-          branchId,
-          feeGroupId: updated.id,
-          sessionId: existing.sessionId,
-          termId: existing.termId,
-          active: true,
-        },
-        data: { active: false },
+    let migrationSummary: { invoicesMoved: number; journalsUpdated: number; duplicatesVoided: number } | null = null;
+    if (termOrSessionChanged && existing.sessionId && existing.termId && resolvedSessionId && resolvedTermId) {
+      // Move existing invoices & linked journals IN PLACE so changing Term/Session NEVER duplicates bills
+      migrationSummary = await migrateFeeGroupTermOrSession(prisma, {
+        branchId,
+        feeGroupId: updated.id,
+        fromSessionId: existing.sessionId,
+        fromTermId: existing.termId,
+        toSessionId: resolvedSessionId,
+        toTermId: resolvedTermId,
+        actor: getActor(req),
       });
     }
 
     let assignmentSummary: any = null;
-    if (allocatedClassIds.length && validTypeIds.length && resolvedSessionId && resolvedTermId) {
+    const prevClassIds = parseJsonIdList(existing.classIds);
+    const prevTypeIds = parseJsonIdList(existing.feeTypeIds);
+    if ((allocatedClassIds.length || prevClassIds.length) && (validTypeIds.length || prevTypeIds.length) && resolvedSessionId && resolvedTermId) {
       assignmentSummary = await assignFeeGroupToClassesAndStudents(prisma, {
         branchId,
         feeGroupId: updated.id,
@@ -1996,21 +2023,33 @@ export async function updateFeeGroup(req: Request, res: Response): Promise<Respo
         termId: resolvedTermId,
         feeTypeIds: validTypeIds,
         nextClassIds: allocatedClassIds,
-        previousClassIds: termOrSessionChanged ? [] : parseJsonIdList(existing.classIds),
-        previousFeeTypeIds: termOrSessionChanged ? [] : parseJsonIdList(existing.feeTypeIds),
+        previousClassIds: prevClassIds,
+        previousFeeTypeIds: prevTypeIds,
         dueDate: dueDate || null,
         actor: getActor(req),
       });
     }
 
     const [hydrated] = await hydrateFeeGroups(branchId, [updated]);
+    const summaryParts: string[] = [];
+    if (migrationSummary && migrationSummary.invoicesMoved > 0) {
+      summaryParts.push(`${migrationSummary.invoicesMoved} invoice(s) moved to ${getTermLabel(resolvedTermId!)}`);
+    }
+    if (assignmentSummary) {
+      if (assignmentSummary.invoicesCreated > 0) summaryParts.push(`${assignmentSummary.invoicesCreated} created`);
+      if (assignmentSummary.invoicesUpdated > 0) summaryParts.push(`${assignmentSummary.invoicesUpdated} updated`);
+      if (assignmentSummary.invoicesVoided > 0) summaryParts.push(`${assignmentSummary.invoicesVoided} removed`);
+      if (assignmentSummary.preservedPaidInvoices > 0) summaryParts.push(`${assignmentSummary.preservedPaidInvoices} paid invoice(s) preserved`);
+    }
+
     return res.json({
       success: true,
-      message: assignmentSummary
-        ? `Fee group updated & synced to ${assignmentSummary.studentsFound} student(s) (${assignmentSummary.invoicesCreated} created, ${assignmentSummary.invoicesUpdated} updated).`
+      message: summaryParts.length > 0
+        ? `Fee group updated (${summaryParts.join(', ')}).`
         : 'Fee group updated successfully.',
       data: { ...hydrated, termLabel: resolvedTermId ? getTermLabel(resolvedTermId) : null },
       assignmentSummary,
+      migrationSummary,
     });
   } catch (error: any) {
     console.error('[FINANCES] Update fee group error:', error);
