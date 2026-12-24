@@ -165,16 +165,22 @@ export async function getBranding(req: Request, res: Response): Promise<Response
       });
     }
 
-    // Always fetch fresh landing page for colors
-    const landingPage = await prisma.schoolLandingPage.findUnique({
-      where: { branchId: branch.id },
-      select: { primaryColor: true, secondaryColor: true }
-    });
+    // Always fetch fresh landing page & system settings directly from DB so signature/branding updates appear immediately
+    const [landingPage, freshSettings] = await Promise.all([
+      prisma.schoolLandingPage.findUnique({
+        where: { branchId: branch.id },
+        select: { primaryColor: true, secondaryColor: true },
+      }),
+      prisma.systemSetting.findUnique({
+        where: { branchId: branch.id },
+      }),
+    ]);
 
-    const name = branch.systemSetting?.schoolName || branch.name;
-    const logo = branch.systemSetting?.logoUrl || (branch as any).logo || (branch as any).systemLogo || null;
-    const primaryColor = landingPage?.primaryColor || branch.landingPage?.primaryColor || (branch as any).idCardPrimaryColor || '#003da5';
-    const secondaryColor = landingPage?.secondaryColor || branch.landingPage?.secondaryColor || (branch as any).idCardSecondaryColor || '#009ca6';
+    const settings = freshSettings || branch.systemSetting;
+    const name = settings?.schoolName || branch.name;
+    const logo = settings?.logoUrl || (branch as any).logo || (branch as any).systemLogo || null;
+    const primaryColor = landingPage?.primaryColor || settings?.primaryColor || branch.landingPage?.primaryColor || (branch as any).idCardPrimaryColor || '#003da5';
+    const secondaryColor = landingPage?.secondaryColor || settings?.secondaryColor || branch.landingPage?.secondaryColor || (branch as any).idCardSecondaryColor || '#009ca6';
 
     return res.json({
       success: true,
@@ -184,10 +190,21 @@ export async function getBranding(req: Request, res: Response): Promise<Response
         branchCode: branch.code,
         branchName: branch.name,
         schoolName: name,
-        tagline: branch.systemSetting?.tagline || 'Excellence in Knowledge & Character',
+        tagline: settings?.tagline || 'Excellence in Knowledge & Character',
+        address: settings?.address || branch.address || '',
+        phone: settings?.phone || branch.phone || '',
+        email: settings?.email || branch.email || '',
+        whatsappNo: settings?.whatsappNo || null,
+        website: settings?.website || null,
         logoUrl: logo,
+        principalSignatureUrl: settings?.principalSignatureUrl || null,
+        principalName: settings?.principalName || null,
         primaryColor,
         secondaryColor,
+        idCardTheme: settings?.idCardTheme || 'EMERALD_MODERN',
+        academicSession: settings?.academicSession || '2025/2026',
+        currentTerm: settings?.currentTerm || 'First Term',
+        currencySymbol: settings?.currencySymbol || '₦',
         subdomain: branch.subdomain || null,
         customDomain: branch.customDomain || null,
         domainStatus: branch.domainStatus || 'ACTIVE'
@@ -484,6 +501,7 @@ export async function getPublicSchoolInfo(req: Request, res: Response): Promise<
         youtubeUrl: settings?.youtubeUrl || null,
         logoUrl: settings?.logoUrl || (branch as any)?.logo || null,
         principalSignatureUrl: settings?.principalSignatureUrl || null,
+        principalName: settings?.principalName || null,
         primaryColor: settings?.primaryColor || '#0f172a',
         secondaryColor: settings?.secondaryColor || '#0284c7',
         idCardTheme: settings?.idCardTheme || 'EMERALD_MODERN',

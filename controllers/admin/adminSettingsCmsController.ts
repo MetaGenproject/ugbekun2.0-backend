@@ -315,8 +315,10 @@ export async function updateSettings(req: Request, res: Response): Promise<Respo
 
     let processedSignatureUrl = principalSignatureUrl;
     if (signatureBase64) {
-      const uploaded = await saveSignatureBase64(signatureBase64, signatureFileName);
-      if (uploaded) processedSignatureUrl = uploaded;
+      const trimmedSig = String(signatureBase64).trim();
+      const uploaded = await saveSignatureBase64(trimmedSig, signatureFileName);
+      // Fallback to raw data URL in DB if external image host transiently fails
+      processedSignatureUrl = uploaded || trimmedSig;
     }
 
     let processedTeacherSignatureUrl: string | null | undefined = undefined;
@@ -485,9 +487,10 @@ export async function updateSettings(req: Request, res: Response): Promise<Respo
         .catch(() => { });
     }
 
-    // Invalidate Redis tenant cache for this branch
+    // Invalidate all Redis tenant caches (branchId, subdomain, and customDomain keys)
     await cacheDel(`tenant:resolve:${branchId}`);
     await cacheDel('tenant:resolve:default');
+    await cacheDelPattern('tenant:resolve:*');
 
     const savedSigConfig = parseTeacherSignatureConfig(updated?.defaultTeacherSignatureUrl);
     return res.json({
