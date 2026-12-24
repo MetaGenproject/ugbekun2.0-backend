@@ -32,6 +32,7 @@ import {
 import { resolveBranchActiveSessionId } from '../../lib/sessionResolver';
 import {
   generateSingleInvoicePdf,
+  generateFeeReceiptPdf,
   generateBatchClassInvoicesPdf,
 } from '../../lib/pdfService';
 
@@ -992,14 +993,26 @@ export async function getSingleInvoicePdf(req: Request, res: Response): Promise<
       return res.status(404).json({ success: false, message: 'Invoice not found.' });
     }
 
-    const branch = await prisma.branch.findUnique({
-      where: { id: branchId },
-      select: { name: true, code: true },
-    });
-
-    const schoolBank = await prisma.schoolBank.findFirst({
-      where: { branchId, isActive: true },
-    });
+    const [branch, systemSetting, schoolBank] = await Promise.all([
+      prisma.branch.findUnique({
+        where: { id: branchId },
+        select: { name: true, code: true },
+      }),
+      prisma.systemSetting.findUnique({
+        where: { branchId },
+        select: {
+          schoolName: true,
+          tagline: true,
+          address: true,
+          logoUrl: true,
+          principalSignatureUrl: true,
+          principalName: true,
+        },
+      }),
+      prisma.schoolBank.findFirst({
+        where: { branchId, isActive: true },
+      }),
+    ]);
 
     const enroll = invoice.student?.enrolls?.[0];
     const className = enroll?.class?.name || 'Classroom';
@@ -1010,14 +1023,19 @@ export async function getSingleInvoicePdf(req: Request, res: Response): Promise<
     const sessionName = schoolYear?.schoolYear || 'Active Session';
 
     const pdfBuffer = await generateSingleInvoicePdf({
-      schoolName: branch?.name || 'Ugbekun Schools',
+      schoolName: systemSetting?.schoolName || branch?.name || 'Ugbekun Schools',
+      tagline: systemSetting?.tagline || '',
+      address: systemSetting?.address || '',
+      logoUrl: systemSetting?.logoUrl || null,
+      principalSignatureUrl: systemSetting?.principalSignatureUrl || null,
+      principalName: systemSetting?.principalName || '',
       branchCode: branch?.code || 'GEN',
       invoiceNo: invoice.invoiceNo,
       termLabel: invoice.termLabel,
       className,
       sectionName,
       sessionName,
-      studentName: `${invoice.student.lastName}, ${invoice.student.firstName}`,
+      studentName: `${invoice.student.firstName} ${invoice.student.lastName}`.trim(),
       registerNo: invoice.student.registerNo || 'Pending',
       issuedAt: invoice.issuedAt,
       dueDate: invoice.dueDate,
@@ -1051,6 +1069,136 @@ export async function getSingleInvoicePdf(req: Request, res: Response): Promise<
 }
 
 /**
+ * GET /api/admin/finances/invoices/:id/receipt-pdf
+ * Generates the official Fee Payment Voucher & Receipt PDF (identical for Admin & Parent portals)
+ * with school logo, motto, payment summary, and uploaded Principal signature.
+ */
+export async function getSingleReceiptPdf(req: Request, res: Response): Promise<Response | void> {
+  const branchId = req.branchId;
+
+  try {
+    const invoiceId = parseInt(req.params.id as string, 10);
+    const requestedPaymentId = req.query?.paymentId ? parseInt(String(req.query.paymentId), 10) : null;
+
+    const invoice = await prisma.invoice.findFirst({
+      where: { id: invoiceId, branchId },
+      include: {
+        student: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            registerNo: true,
+            enrolls: {
+              take: 1,
+              orderBy: { createdAt: 'desc' },
+              include: {
+                class: { select: { name: true } },
+                section: { select: { name: true } },
+              },
+            },
+          },
+        },
+        items: { where: { active: true } },
+        payments: {
+          orderBy: { paidAt: 'desc' },
+        },
+      },
+    });
+
+    if (!invoice) {
+      return res.status(404).json({ success: false, message: 'Invoice not found.' });
+    }
+
+    const successfulPayments = (invoice.payments || []).filter(
+      (p) => String(p.status || 'SUCCESSFUL').toUpperCase() === 'SUCCESSFUL'
+    );
+    const chosenPayment =
+      (requestedPaymentId
+        ? successfulPayments.find((p) => p.id === requestedPaymentId) ||
+          (invoice.payments || []).find((p) => p.id === requestedPaymentId)
+        : null) ||
+      successfulPayments[0] ||
+      (invoice.payments || [])[0] ||
+      null;
+
+    const amountPaid = chosenPayment
+      ? parseFloat(chosenPayment.amount.toString())
+      : parseFloat(invoice.paidAmount.toString());
+
+    if (amountPaid <= 0 && !chosenPayment) {
+      return res.status(400).json({
+        success: false,
+        message: 'No payment has been recorded on this invoice yet.',
+      });
+    }
+
+    const [branch, systemSetting] = await Promise.all([
+      prisma.branch.findUnique({
+        where: { id: branchId },
+        select: { name: true, code: true },
+      }),
+      prisma.systemSetting.findUnique({
+        where: { branchId },
+        select: {
+          schoolName: true,
+          tagline: true,
+          address: true,
+          logoUrl: true,
+          principalSignatureUrl: true,
+          principalName: true,
+        },
+      }),
+    ]);
+
+    const enroll = invoice.student?.enrolls?.[0];
+    const className = enroll?.class?.name || 'Classroom';
+    const sectionName = enroll?.section?.name || '';
+    const sessionId = invoice.sessionId || (await resolveFinanceSession(branchId));
+    const schoolYear = await prisma.schoolYear.findUnique({ where: { id: sessionId }, select: { schoolYear: true } });
+
+    const receiptNo =
+      chosenPayment?.reference ||
+      `REC-${chosenPayment?.id || invoice.id}`;
+
+    const pdfBuffer = await generateFeeReceiptPdf({
+      schoolName: systemSetting?.schoolName || branch?.name || 'Ugbekun Schools',
+      tagline: systemSetting?.tagline || '',
+      address: systemSetting?.address || '',
+      logoUrl: systemSetting?.logoUrl || null,
+      principalSignatureUrl: systemSetting?.principalSignatureUrl || null,
+      principalName: systemSetting?.principalName || '',
+      receiptNo,
+      invoiceNo: invoice.invoiceNo,
+      paidAt: chosenPayment?.paidAt || invoice.updatedAt || invoice.issuedAt,
+      studentName: `${invoice.student.firstName} ${invoice.student.lastName}`.trim(),
+      registerNo: invoice.student.registerNo || '—',
+      className,
+      sectionName,
+      termLabel: invoice.termLabel || getTermLabel(invoice.termId),
+      sessionName: schoolYear?.schoolYear || '',
+      method: chosenPayment?.method || 'CASH',
+      reference: chosenPayment?.reference || receiptNo,
+      notes: chosenPayment?.notes || '',
+      amountPaid,
+      balanceAmount: parseFloat(invoice.balanceAmount.toString()),
+      items: invoice.items.map((item) => ({
+        description: item.description,
+        amount: parseFloat(item.amount.toString()),
+      })),
+    });
+
+    const safeReceipt = String(receiptNo).replace(/[\/\\\s]+/g, '_');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="Receipt_${safeReceipt}.pdf"`);
+    return res.send(pdfBuffer);
+  } catch (error) {
+    console.error('[ADMIN INVOICES] Download single receipt PDF error:', error);
+    return res.status(500).json({ success: false, message: 'Failed to generate fee receipt PDF.' });
+  }
+}
+
+/**
  * GET /api/admin/finances/invoices/batch-pdf
  */
 export async function getBatchInvoicesPdf(req: Request, res: Response): Promise<Response | void> {
@@ -1068,10 +1216,23 @@ export async function getBatchInvoicesPdf(req: Request, res: Response): Promise<
 
     const sessionId = await resolveFinanceSession(branchId, querySessionId);
 
-    const branch = await prisma.branch.findUnique({
-      where: { id: branchId },
-      select: { name: true, code: true },
-    });
+    const [branch, systemSetting] = await Promise.all([
+      prisma.branch.findUnique({
+        where: { id: branchId },
+        select: { name: true, code: true },
+      }),
+      prisma.systemSetting.findUnique({
+        where: { branchId },
+        select: {
+          schoolName: true,
+          tagline: true,
+          address: true,
+          logoUrl: true,
+          principalSignatureUrl: true,
+          principalName: true,
+        },
+      }),
+    ]);
 
     const cls = await prisma.class.findUnique({ where: { id: parsedClassId }, select: { name: true } });
     const sec = parsedSectionId
@@ -1153,7 +1314,12 @@ export async function getBatchInvoicesPdf(req: Request, res: Response): Promise<
     }));
 
     const pdfBuffer = await generateBatchClassInvoicesPdf({
-      schoolName: branch?.name || 'Ugbekun Schools',
+      schoolName: systemSetting?.schoolName || branch?.name || 'Ugbekun Schools',
+      tagline: systemSetting?.tagline || '',
+      address: systemSetting?.address || '',
+      logoUrl: systemSetting?.logoUrl || null,
+      principalSignatureUrl: systemSetting?.principalSignatureUrl || null,
+      principalName: systemSetting?.principalName || '',
       branchCode: branch?.code || 'GEN',
       className,
       sectionName,
@@ -1804,6 +1970,23 @@ export async function updateFeeGroup(req: Request, res: Response): Promise<Respo
       },
     });
 
+    const termOrSessionChanged =
+      (existing.termId && resolvedTermId && existing.termId !== resolvedTermId) ||
+      (existing.sessionId && resolvedSessionId && existing.sessionId !== resolvedSessionId);
+
+    if (termOrSessionChanged && existing.sessionId && existing.termId) {
+      await prisma.feeAssignment.updateMany({
+        where: {
+          branchId,
+          feeGroupId: updated.id,
+          sessionId: existing.sessionId,
+          termId: existing.termId,
+          active: true,
+        },
+        data: { active: false },
+      });
+    }
+
     let assignmentSummary: any = null;
     if (allocatedClassIds.length && validTypeIds.length && resolvedSessionId && resolvedTermId) {
       assignmentSummary = await assignFeeGroupToClassesAndStudents(prisma, {
@@ -1813,8 +1996,8 @@ export async function updateFeeGroup(req: Request, res: Response): Promise<Respo
         termId: resolvedTermId,
         feeTypeIds: validTypeIds,
         nextClassIds: allocatedClassIds,
-        previousClassIds: parseJsonIdList(existing.classIds),
-        previousFeeTypeIds: parseJsonIdList(existing.feeTypeIds),
+        previousClassIds: termOrSessionChanged ? [] : parseJsonIdList(existing.classIds),
+        previousFeeTypeIds: termOrSessionChanged ? [] : parseJsonIdList(existing.feeTypeIds),
         dueDate: dueDate || null,
         actor: getActor(req),
       });

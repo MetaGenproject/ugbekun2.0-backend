@@ -18,6 +18,7 @@ router.get('/child/:studentId/grades', parentController.assertChildLinked, paren
 router.get('/child/:studentId/report-card/options', parentController.assertChildLinked, parentController.getChildReportCardOptions);
 router.get('/child/:studentId/export-pdf', parentController.assertChildLinked, parentController.exportChildReportPdf);
 router.get('/child/:studentId/invoices', parentController.assertChildLinked, parentController.getChildInvoices);
+router.get('/child/:studentId/invoices/:invoiceId/receipt-pdf', parentController.assertChildLinked, parentController.getChildReceiptPdf);
 router.post('/child/:studentId/invoices/:invoiceId/pay', parentController.assertChildLinked, parentController.initializeChildInvoicePayment);
 router.post('/payments/verify', parentController.verifyChildInvoicePayment);
 router.get('/child/:studentId/timetable', parentController.assertChildLinked, parentController.getChildTimetable);

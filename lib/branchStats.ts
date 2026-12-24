@@ -1,4 +1,5 @@
 import { PrismaClient } from '@prisma/client';
+import { fromMinor, parseTermId, toMinor } from './ledgerService';
 
 export const STAFF_ROLES = [4, 8, 9, 12, 13];
 
@@ -80,7 +81,9 @@ export async function getBranchStats(
     subjectsCount,
     admissionsCount,
     invoiceAgg,
+    termInvoiceAgg,
     paymentAgg,
+    termPaymentAgg,
   ] = await Promise.all([
     prisma.student
       .count({
@@ -103,28 +106,88 @@ export async function getBranchStats(
     countStaffForBranch(prisma, branch, options.staffUsers).catch(() => 0),
     prisma.class.count({ where: { branchId } }).catch(() => 0),
     prisma.subject.count({ where: { branchId } }).catch(() => 0),
-    prisma.onlineAdmission ? prisma.onlineAdmission.count().catch(() => 0) : Promise.resolve(0),
+    prisma.onlineAdmission ? prisma.onlineAdmission.count({ where: { branchId } }).catch(() => 0) : Promise.resolve(0),
     prisma.invoice
       ? prisma.invoice
           .aggregate({
-            where: { branchId },
-            _sum: { netAmount: true, paidAmount: true, dueAmount: true },
+            where: { branchId, status: { not: 'voided' } },
+            _sum: {
+              totalAmount: true,
+              paidAmount: true,
+              balanceAmount: true,
+              discountAmount: true,
+              waivedAmount: true,
+              refundedAmount: true,
+            },
           })
           .catch(() => null)
       : Promise.resolve(null),
+    (() => {
+      const currentTermId = parseTermId(branch.systemSetting?.currentTerm);
+      if (!prisma.invoice || !currentTermId) return Promise.resolve(null);
+      return prisma.invoice
+        .aggregate({
+          where: { branchId, status: { not: 'voided' }, termId: currentTermId },
+          _sum: {
+            totalAmount: true,
+            paidAmount: true,
+            balanceAmount: true,
+            discountAmount: true,
+            waivedAmount: true,
+            refundedAmount: true,
+          },
+        })
+        .catch(() => null);
+    })(),
     prisma.payment
       ? prisma.payment
           .aggregate({
-            where: { invoice: { branchId } },
+            where: { branchId, status: { in: ['SUCCESSFUL', 'REFUNDED'] } },
             _sum: { amount: true },
           })
           .catch(() => null)
       : Promise.resolve(null),
+    (() => {
+      const currentTermId = parseTermId(branch.systemSetting?.currentTerm);
+      if (!prisma.payment || !currentTermId) return Promise.resolve(null);
+      return prisma.payment
+        .aggregate({
+          where: {
+            branchId,
+            status: { in: ['SUCCESSFUL', 'REFUNDED'] },
+            invoice: { termId: currentTermId, status: { not: 'voided' } },
+          },
+          _sum: { amount: true },
+        })
+        .catch(() => null);
+    })(),
   ]);
 
-  const feeCollected = paymentAgg?._sum?.amount || invoiceAgg?._sum?.paidAmount || 0;
-  const feeOutstanding = invoiceAgg?._sum?.dueAmount || 0;
-  const feeExpected = invoiceAgg?._sum?.netAmount || feeCollected + feeOutstanding;
+  const computeFeeNumbers = (invAgg: any, payAgg: any) => {
+    const grossBilledMinor = toMinor(invAgg?._sum?.totalAmount || 0);
+    const discountMinor = toMinor(invAgg?._sum?.discountAmount || 0);
+    const waivedMinor = toMinor(invAgg?._sum?.waivedAmount || 0);
+    const refundedMinor = toMinor(invAgg?._sum?.refundedAmount || 0);
+    const paidFromInvoicesMinor = toMinor(invAgg?._sum?.paidAmount || 0);
+    const paidFromPaymentsMinor = toMinor(payAgg?._sum?.amount || 0);
+    const grossCollectedMinor = Math.max(paidFromInvoicesMinor, paidFromPaymentsMinor);
+    const netCollectedMinor = Math.max(0, grossCollectedMinor - refundedMinor);
+    const outstandingMinor = Math.max(0, toMinor(invAgg?._sum?.balanceAmount || 0));
+    const netExpectedMinor = Math.max(0, grossBilledMinor - discountMinor - waivedMinor);
+
+    return {
+      collected: fromMinor(netCollectedMinor),
+      outstanding: fromMinor(outstandingMinor),
+      expected: fromMinor(netExpectedMinor || netCollectedMinor + outstandingMinor),
+    };
+  };
+
+  const allFees = computeFeeNumbers(invoiceAgg, paymentAgg);
+  const termFees = termInvoiceAgg ? computeFeeNumbers(termInvoiceAgg, termPaymentAgg) : allFees;
+
+  const feeCollected = allFees.collected;
+  const feeOutstanding = allFees.outstanding;
+  const feeExpected = allFees.expected;
 
   const name = branch.systemSetting?.schoolName || branch.name;
 
@@ -142,6 +205,9 @@ export async function getBranchStats(
     feeCollected,
     feeOutstanding,
     feeExpected,
+    feeTermCollected: termFees.collected,
+    feeTermOutstanding: termFees.outstanding,
+    feeTermExpected: termFees.expected,
     settings: branch.systemSetting || null,
   };
 }

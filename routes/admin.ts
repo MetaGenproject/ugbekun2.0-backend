@@ -282,6 +282,7 @@ import {
   previewBatchInvoices,
   generateBatchInvoices,
   getSingleInvoicePdf,
+  getSingleReceiptPdf,
   getBatchInvoicesPdf,
   getInvoices,
   createInvoice,
@@ -747,6 +748,7 @@ router.post('/finances/invoices/batch-preview', requireFinanceAccess('canManageF
 router.post('/finances/invoices/batch-generate', requireFinanceAccess('canManageFees'), generateBatchInvoices);
 router.post('/finances/invoices/bulk', requireFinanceAccess('canManageFees'), generateBatchInvoices);
 router.get('/finances/invoices/:id/pdf', requireFinanceAccess(), getSingleInvoicePdf);
+router.get('/finances/invoices/:id/receipt-pdf', requireFinanceAccess(), getSingleReceiptPdf);
 router.get('/finances/invoices/batch-pdf', requireFinanceAccess(), getBatchInvoicesPdf);
 router.get('/finances/invoices', requireFinanceAccess(), getInvoices);
 router.post('/finances/invoices', requireFinanceAccess('canManageFees'), createInvoice);

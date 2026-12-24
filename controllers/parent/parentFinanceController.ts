@@ -3,6 +3,7 @@ import prisma from '../../lib/prisma';
 import { recordPayment } from '../../lib/accountingService';
 import { ACADEMIC_TERMS, getTermLabel, parseTermId } from '../../lib/ledgerService';
 import { initializeOnlinePayment, publicPaymentConfig, verifyOnlinePayment } from '../../lib/paymentGateway';
+import { generateFeeReceiptPdf } from '../../lib/pdfService';
 
 /**
  * GET /api/parent/child/:studentId/invoices
@@ -27,7 +28,7 @@ export async function getChildInvoices(req: Request, res: Response): Promise<Res
       ];
     }
 
-    const [invoices, schoolBank, financialBank, sessions] = await Promise.all([
+    const [invoices, schoolBank, financialBank, sessions, systemSetting, branch] = await Promise.all([
       prisma.invoice.findMany({
         where,
         include: {
@@ -49,6 +50,21 @@ export async function getChildInvoices(req: Request, res: Response): Promise<Res
       prisma.schoolYear.findMany({
         select: { id: true, schoolYear: true },
         orderBy: { id: 'desc' },
+      }),
+      prisma.systemSetting.findUnique({
+        where: { branchId: req.studentBranchId! },
+        select: {
+          schoolName: true,
+          tagline: true,
+          address: true,
+          logoUrl: true,
+          principalSignatureUrl: true,
+          principalName: true,
+        },
+      }),
+      prisma.branch.findUnique({
+        where: { id: req.studentBranchId! },
+        select: { name: true },
       }),
     ]);
 
@@ -127,6 +143,14 @@ export async function getChildInvoices(req: Request, res: Response): Promise<Res
       success: true,
       invoices: formattedInvoices,
       schoolBank: resolvedBank,
+      schoolBranding: {
+        schoolName: systemSetting?.schoolName || branch?.name || 'School',
+        tagline: systemSetting?.tagline || '',
+        address: systemSetting?.address || '',
+        logoUrl: systemSetting?.logoUrl || null,
+        principalSignatureUrl: systemSetting?.principalSignatureUrl || null,
+        principalName: systemSetting?.principalName || '',
+      },
       sessions,
       terms: ACADEMIC_TERMS,
       totalFeeAmount,
@@ -137,6 +161,135 @@ export async function getChildInvoices(req: Request, res: Response): Promise<Res
   } catch (error) {
     console.error('[PARENT] Get child invoices error:', error);
     return res.status(500).json({ success: false, message: 'Failed to retrieve fee invoices.' });
+  }
+}
+
+/**
+ * GET /api/parent/child/:studentId/invoices/:invoiceId/receipt-pdf
+ * Streams the exact same verified Fee Payment Voucher & Receipt PDF as the Admin portal,
+ * complete with school logo, motto, transaction summary, and uploaded Principal signature.
+ */
+export async function getChildReceiptPdf(req: Request, res: Response): Promise<Response | void> {
+  try {
+    const invoiceId = parseInt(req.params.invoiceId as string, 10);
+    const requestedPaymentId = req.query?.paymentId ? parseInt(String(req.query.paymentId), 10) : null;
+
+    const invoice = await prisma.invoice.findFirst({
+      where: {
+        id: invoiceId,
+        studentId: req.studentId,
+        branchId: req.studentBranchId,
+        status: { not: 'voided' },
+      },
+      include: {
+        student: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            registerNo: true,
+            enrolls: {
+              take: 1,
+              orderBy: { createdAt: 'desc' },
+              include: {
+                class: { select: { name: true } },
+                section: { select: { name: true } },
+              },
+            },
+          },
+        },
+        items: { where: { active: true } },
+        payments: {
+          orderBy: { paidAt: 'desc' },
+        },
+      },
+    });
+
+    if (!invoice) {
+      return res.status(404).json({ success: false, message: 'Invoice not found.' });
+    }
+
+    const successfulPayments = (invoice.payments || []).filter(
+      (p) => String(p.status || 'SUCCESSFUL').toUpperCase() === 'SUCCESSFUL'
+    );
+    const chosenPayment =
+      (requestedPaymentId
+        ? successfulPayments.find((p) => p.id === requestedPaymentId) ||
+          (invoice.payments || []).find((p) => p.id === requestedPaymentId)
+        : null) ||
+      successfulPayments[0] ||
+      (invoice.payments || [])[0] ||
+      null;
+
+    const amountPaid = chosenPayment
+      ? parseFloat(chosenPayment.amount.toString())
+      : parseFloat(invoice.paidAmount.toString());
+
+    if (amountPaid <= 0 && !chosenPayment) {
+      return res.status(400).json({
+        success: false,
+        message: 'No payment has been recorded on this invoice yet.',
+      });
+    }
+
+    const [branch, systemSetting, schoolYear] = await Promise.all([
+      prisma.branch.findUnique({
+        where: { id: req.studentBranchId! },
+        select: { name: true },
+      }),
+      prisma.systemSetting.findUnique({
+        where: { branchId: req.studentBranchId! },
+        select: {
+          schoolName: true,
+          tagline: true,
+          address: true,
+          logoUrl: true,
+          principalSignatureUrl: true,
+          principalName: true,
+        },
+      }),
+      invoice.sessionId
+        ? prisma.schoolYear.findUnique({ where: { id: invoice.sessionId }, select: { schoolYear: true } })
+        : Promise.resolve(null),
+    ]);
+
+    const enroll = invoice.student?.enrolls?.[0];
+    const receiptNo = chosenPayment?.reference || `REC-${chosenPayment?.id || invoice.id}`;
+
+    const pdfBuffer = await generateFeeReceiptPdf({
+      schoolName: systemSetting?.schoolName || branch?.name || 'Ugbekun Schools',
+      tagline: systemSetting?.tagline || '',
+      address: systemSetting?.address || '',
+      logoUrl: systemSetting?.logoUrl || null,
+      principalSignatureUrl: systemSetting?.principalSignatureUrl || null,
+      principalName: systemSetting?.principalName || '',
+      receiptNo,
+      invoiceNo: invoice.invoiceNo,
+      paidAt: chosenPayment?.paidAt || invoice.updatedAt || invoice.issuedAt,
+      studentName: `${invoice.student.firstName} ${invoice.student.lastName}`.trim(),
+      registerNo: invoice.student.registerNo || '—',
+      className: enroll?.class?.name || 'Classroom',
+      sectionName: enroll?.section?.name || '',
+      termLabel: invoice.termLabel || getTermLabel(invoice.termId),
+      sessionName: schoolYear?.schoolYear || '',
+      method: chosenPayment?.method || 'CASH',
+      reference: chosenPayment?.reference || receiptNo,
+      notes: chosenPayment?.notes || '',
+      amountPaid,
+      balanceAmount: parseFloat(invoice.balanceAmount.toString()),
+      items: invoice.items.map((item) => ({
+        description: item.description,
+        amount: parseFloat(item.amount.toString()),
+      })),
+    });
+
+    const safeReceipt = String(receiptNo).replace(/[\/\\\s]+/g, '_');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="Receipt_${safeReceipt}.pdf"`);
+    return res.send(pdfBuffer);
+  } catch (error) {
+    console.error('[PARENT] Download child receipt PDF error:', error);
+    return res.status(500).json({ success: false, message: 'Failed to generate fee receipt PDF.' });
   }
 }
 

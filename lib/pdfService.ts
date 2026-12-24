@@ -2945,10 +2945,388 @@ function generateEmploymentLetterPdf(params) {
   });
 }
 
+function resolveUnicodeFontPath(fileName: string): string | null {
+  const candidates = [
+    path.resolve(__dirname, '../assets/fonts', fileName),
+    path.resolve(__dirname, '../../assets/fonts', fileName),
+    path.resolve(process.cwd(), 'assets/fonts', fileName),
+    path.join('/usr/share/fonts/truetype/dejavu', fileName),
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {
+      // ignore fs access errors
+    }
+  }
+  return null;
+}
+
+function registerUnicodeReceiptFonts(doc: any): {
+  regular: string;
+  bold: string;
+  oblique: string;
+  currency: string;
+} {
+  const regPath = resolveUnicodeFontPath('DejaVuSans.ttf');
+  const boldPath = resolveUnicodeFontPath('DejaVuSans-Bold.ttf');
+  const obliquePath = resolveUnicodeFontPath('DejaVuSans-Oblique.ttf');
+
+  if (regPath && boldPath) {
+    try {
+      doc.registerFont('UgbekunSans', regPath);
+      doc.registerFont('UgbekunSans-Bold', boldPath);
+      if (obliquePath) {
+        doc.registerFont('UgbekunSans-Oblique', obliquePath);
+      }
+      return {
+        regular: 'UgbekunSans',
+        bold: 'UgbekunSans-Bold',
+        oblique: obliquePath ? 'UgbekunSans-Oblique' : 'UgbekunSans',
+        currency: '₦',
+      };
+    } catch {
+      // fall back to built-in fonts
+    }
+  }
+  return {
+    regular: 'Helvetica',
+    bold: 'Helvetica-Bold',
+    oblique: 'Helvetica-Oblique',
+    currency: 'NGN ',
+  };
+}
+
+function formatReceiptMoney(amount: number, currency: string, withDecimals = false): string {
+  const num = Number(amount) || 0;
+  return `${currency}${num.toLocaleString('en-US', withDecimals ? { minimumFractionDigits: 2, maximumFractionDigits: 2 } : { maximumFractionDigits: 2 })}`;
+}
+
+/**
+ * Generates an official Fee Payment Voucher & Receipt PDF matching the
+ * verified on-screen receipt layout, complete with school logo, crisp Naira
+ * typography, and the school's uploaded Principal / Authorized signature.
+ */
+async function generateFeeReceiptPdf(params: any): Promise<Buffer> {
+  const {
+    schoolName = 'School Name',
+    tagline = '',
+    address = '',
+    logoUrl = null,
+    logoBuffer: suppliedLogoBuffer = null,
+    principalSignatureUrl = null,
+    principalSignatureBuffer: suppliedSigBuffer = null,
+    principalName = '',
+    receiptNo = 'REC-000000',
+    invoiceNo = 'N/A',
+    paidAt = new Date(),
+    studentName = 'Student',
+    registerNo = '—',
+    className = 'Classroom',
+    sectionName = '',
+    termLabel = 'Current Term',
+    sessionName = '',
+    method = 'CASH',
+    reference = '',
+    notes = '',
+    amountPaid = 0,
+    balanceAmount = 0,
+    items = [],
+  } = params || {};
+
+  const [logoBuffer, principalSigBuffer] = await Promise.all([
+    suppliedLogoBuffer ? Promise.resolve(suppliedLogoBuffer) : fetchImage(logoUrl),
+    suppliedSigBuffer ? Promise.resolve(suppliedSigBuffer) : fetchImage(principalSignatureUrl),
+  ]);
+
+  return new Promise((resolve, reject) => {
+    try {
+      const doc = new PDFDocument({
+        size: 'A4',
+        margin: 36,
+        info: {
+          Title: `Fee Payment Receipt - ${receiptNo}`,
+          Author: schoolName || 'Ugbekun Schools Platform',
+        },
+      });
+
+      const chunks: Buffer[] = [];
+      doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+
+      const fonts = registerUnicodeReceiptFonts(doc);
+
+      const pageW = doc.page.width; // 595.28
+      const cardW = 460;
+      const cardX = (pageW - cardW) / 2;
+      const innerX = cardX + 26;
+      const innerW = cardW - 52;
+      const colGap = 16;
+      const halfW = (innerW - colGap) / 2;
+
+      const cardTop = 36;
+      let y = cardTop + 24;
+
+      // Measure dynamic heights first so outer rounded voucher card wraps content cleanly
+      const cleanSchoolName = String(schoolName || 'School Name').trim().toUpperCase();
+      const cleanTagline = String(tagline || '').trim();
+      const cleanAddress = String(address || '').trim();
+      const cleanStudent = String(studentName || 'Student').trim().toUpperCase();
+      const cleanClass = [className, sectionName].filter(Boolean).join(' ') || 'Classroom';
+      const cleanTerm = [termLabel, sessionName].filter(Boolean).join(' • ') || 'Current Term';
+      const cleanMethod = String(method || 'CASH').trim().toUpperCase();
+      const cleanRef = String(reference || receiptNo || '').trim();
+      const cleanNotes = String(notes || '').trim();
+      const paidDateStr = paidAt
+        ? new Date(paidAt).toLocaleDateString('en-GB')
+        : new Date().toLocaleDateString('en-GB');
+      const paidNum = Number(amountPaid) || 0;
+      const balNum = Math.max(0, Number(balanceAmount) || 0);
+
+      // Compute card height accurately
+      doc.font(fonts.bold).fontSize(15);
+      const schoolNameH = doc.heightOfString(cleanSchoolName, { width: innerW, align: 'center' });
+      doc.font(fonts.oblique).fontSize(9.5);
+      const taglineH = cleanTagline ? doc.heightOfString(cleanTagline, { width: innerW, align: 'center' }) + 4 : 0;
+      doc.font(fonts.regular).fontSize(8.5);
+      const addressH = cleanAddress ? doc.heightOfString(cleanAddress, { width: innerW, align: 'center' }) + 4 : 0;
+      const logoH = logoBuffer ? 62 : 0;
+      const headerBlockH = logoH + schoolNameH + taglineH + addressH + 42;
+
+      doc.font(fonts.bold).fontSize(10.5);
+      const studentNameH = Math.max(16, doc.heightOfString(cleanStudent, { width: halfW - 14 }));
+      const metaBoxH = 128 + Math.max(0, studentNameH - 16);
+
+      const summaryRowsCount = 1 + (cleanRef ? 1 : 0) + (cleanNotes ? 1 : 0);
+      const renderedItems = Array.isArray(items) ? items.slice(0, 6) : [];
+      const itemsBlockH = renderedItems.length > 0 ? 18 + renderedItems.length * 16 + 8 : 0;
+      const summaryBoxH = 38 + summaryRowsCount * 30 + itemsBlockH + 74;
+
+      const footerBlockH = 92;
+      const totalCardH = Math.min(765, 24 + headerBlockH + 18 + metaBoxH + 18 + summaryBoxH + 22 + footerBlockH + 18);
+
+      // Outer Voucher Card Background & Border
+      doc.save();
+      doc.lineWidth(1.1);
+      doc.roundedRect(cardX, cardTop, cardW, totalCardH, 16)
+        .fillAndStroke('#f8fafc', '#e2e8f0');
+      doc.restore();
+
+      // ─── 1. HEADER BRANDING ──────────────────────────────────────────
+      if (logoBuffer) {
+        safeDrawPdfImage(doc, logoBuffer, pageW / 2 - 26, y, {
+          fit: [52, 52],
+          align: 'center',
+          valign: 'center',
+        });
+        y += 60;
+      }
+
+      doc.fillColor('#0f172a')
+        .font(fonts.bold)
+        .fontSize(15)
+        .text(cleanSchoolName, innerX, y, { width: innerW, align: 'center' });
+      y += schoolNameH + 4;
+
+      if (cleanTagline) {
+        doc.fillColor('#64748b')
+          .font(fonts.oblique)
+          .fontSize(9.5)
+          .text(cleanTagline, innerX, y, { width: innerW, align: 'center' });
+        y += taglineH;
+      }
+
+      if (cleanAddress) {
+        doc.fillColor('#64748b')
+          .font(fonts.regular)
+          .fontSize(8.5)
+          .text(cleanAddress, innerX, y, { width: innerW, align: 'center' });
+        y += addressH;
+      }
+
+      // Soft Emerald Pill Badge
+      const pillW = 228;
+      const pillH = 22;
+      const pillX = pageW / 2 - pillW / 2;
+      y += 4;
+      doc.roundedRect(pillX, y, pillW, pillH, 11).fill('#d1fae5');
+      doc.fillColor('#065f46')
+        .font(fonts.bold)
+        .fontSize(8.5)
+        .text('FEE PAYMENT VOUCHER & RECEIPT', pillX, y + 6, { width: pillW, align: 'center' });
+      y += pillH + 16;
+
+      // Subtle header divider
+      doc.moveTo(innerX, y).lineTo(innerX + innerW, y).lineWidth(0.75).stroke('#e2e8f0');
+      y += 16;
+
+      // ─── 2. RECEIPT & STUDENT METADATA CARD ──────────────────────────
+      doc.lineWidth(0.9);
+      doc.roundedRect(innerX, y, innerW, metaBoxH, 12)
+        .fillAndStroke('#ffffff', '#e2e8f0');
+
+      const padX = innerX + 16;
+      const rightColX = innerX + halfW + colGap;
+      let my = y + 14;
+
+      // Row 1: Receipt No | Payment Date
+      doc.fillColor('#94a3b8').font(fonts.bold).fontSize(7.5)
+        .text('RECEIPT NO', padX, my, { width: halfW - 14 })
+        .text('PAYMENT DATE', rightColX, my, { width: halfW - 16, align: 'right' });
+      my += 12;
+      doc.fillColor('#0f172a').font(fonts.bold).fontSize(11)
+        .text(String(receiptNo), padX, my, { width: halfW - 14 });
+      doc.fillColor('#1e293b').font(fonts.bold).fontSize(10)
+        .text(paidDateStr, rightColX, my, { width: halfW - 16, align: 'right' });
+      my += 26;
+
+      // Row 2: Student Name | Registration No
+      doc.fillColor('#94a3b8').font(fonts.bold).fontSize(7.5)
+        .text('STUDENT NAME', padX, my, { width: halfW - 14 })
+        .text('REGISTRATION NO', rightColX, my, { width: halfW - 16, align: 'right' });
+      my += 12;
+      doc.fillColor('#0f172a').font(fonts.bold).fontSize(10.5)
+        .text(cleanStudent, padX, my, { width: halfW - 14 });
+      doc.fillColor('#1e293b').font(fonts.bold).fontSize(10)
+        .text(String(registerNo || '—'), rightColX, my, { width: halfW - 16, align: 'right' });
+      my += studentNameH + 12;
+
+      // Row 3: Classroom | Academic Term
+      doc.fillColor('#94a3b8').font(fonts.bold).fontSize(7.5)
+        .text('CLASSROOM', padX, my, { width: halfW - 14 })
+        .text('ACADEMIC TERM', rightColX, my, { width: halfW - 16, align: 'right' });
+      my += 12;
+      doc.fillColor('#1e293b').font(fonts.bold).fontSize(10)
+        .text(cleanClass, padX, my, { width: halfW - 14 })
+        .text(cleanTerm, rightColX, my, { width: halfW - 16, align: 'right' });
+
+      y += metaBoxH + 16;
+
+      // ─── 3. TRANSACTION SUMMARY CARD ─────────────────────────────────
+      doc.lineWidth(0.9);
+      doc.roundedRect(innerX, y, innerW, summaryBoxH, 12)
+        .fillAndStroke('#ffffff', '#e2e8f0');
+
+      // Card Header Strip
+      doc.save();
+      doc.roundedRect(innerX, y, innerW, 34, 12).clip();
+      doc.rect(innerX, y, innerW, 34).fill('#f1f5f9');
+      doc.restore();
+      doc.moveTo(innerX, y + 34).lineTo(innerX + innerW, y + 34).lineWidth(0.8).stroke('#e2e8f0');
+
+      doc.fillColor('#334155').font(fonts.bold).fontSize(9.5)
+        .text('Transaction Summary', padX, y + 11, { width: halfW - 10 })
+        .text(`Invoice #${invoiceNo || 'N/A'}`, rightColX - 24, y + 11, { width: halfW + 8, align: 'right' });
+
+      let sy = y + 46;
+      const drawSummaryRow = (label: string, value: string, valueFont = fonts.bold) => {
+        doc.fillColor('#475569').font(fonts.regular).fontSize(9.5)
+          .text(label, padX, sy, { width: halfW });
+        doc.fillColor('#0f172a').font(valueFont).fontSize(9.5)
+          .text(value, rightColX - 20, sy, { width: halfW + 4, align: 'right' });
+        sy += 20;
+        doc.moveTo(padX, sy).lineTo(innerX + innerW - 16, sy).lineWidth(0.5).stroke('#f1f5f9');
+        sy += 10;
+      };
+
+      drawSummaryRow('Payment Mode', cleanMethod, fonts.bold);
+      if (cleanRef) {
+        drawSummaryRow('Reference / Teller ID', cleanRef, fonts.regular);
+      }
+      if (cleanNotes) {
+        drawSummaryRow('Cashier Note', cleanNotes.slice(0, 48), fonts.regular);
+      }
+
+      if (renderedItems.length > 0) {
+        doc.fillColor('#64748b').font(fonts.bold).fontSize(7.5)
+          .text('FEE ITEMS COVERED', padX, sy);
+        sy += 13;
+        for (const item of renderedItems) {
+          const itemLabel = String(item.description || item.name || 'Fee Item').slice(0, 40);
+          const itemAmt = formatReceiptMoney(Number(item.amount) || 0, fonts.currency, false);
+          doc.fillColor('#475569').font(fonts.regular).fontSize(8.5)
+            .text(itemLabel, padX, sy, { width: innerW - 110 });
+          doc.fillColor('#334155').font(fonts.bold).fontSize(8.5)
+            .text(itemAmt, innerX + innerW - 106, sy, { width: 90, align: 'right' });
+          sy += 16;
+        }
+        doc.moveTo(padX, sy + 2).lineTo(innerX + innerW - 16, sy + 2).lineWidth(0.6).stroke('#e2e8f0');
+        sy += 10;
+      }
+
+      // Total Amount Paid
+      sy += 2;
+      doc.fillColor('#0f172a').font(fonts.bold).fontSize(11)
+        .text('Total Amount Paid', padX, sy + 2, { width: halfW });
+      doc.fillColor('#047857').font(fonts.bold).fontSize(15)
+        .text(formatReceiptMoney(paidNum, fonts.currency, false), rightColX - 30, sy - 1, { width: halfW + 14, align: 'right' });
+      sy += 28;
+
+      // Outstanding Balance
+      const balLabel = balNum <= 0
+        ? `${formatReceiptMoney(0, fonts.currency, false)} (Fully Cleared)`
+        : formatReceiptMoney(balNum, fonts.currency, false);
+      doc.fillColor('#64748b').font(fonts.regular).fontSize(9.5)
+        .text('Outstanding Balance', padX, sy, { width: halfW });
+      doc.fillColor(balNum > 0 ? '#d97706' : '#059669').font(fonts.bold).fontSize(9.5)
+        .text(balLabel, rightColX - 30, sy, { width: halfW + 14, align: 'right' });
+
+      y += summaryBoxH + 20;
+
+      // ─── 4. FOOTER & PRINCIPAL SIGNATURE BLOCK ───────────────────────
+      doc.save();
+      doc.moveTo(innerX, y).lineTo(innerX + innerW, y)
+        .lineWidth(0.8)
+        .dash(3, { space: 3 })
+        .stroke('#cbd5e1');
+      doc.undash();
+      doc.restore();
+
+      const sigAreaTop = y + 10;
+      const sigLineY = sigAreaTop + 44;
+      const sigBoxW = 180;
+      const sigBoxX = innerX + innerW - sigBoxW;
+
+      // Left Footer Text
+      doc.fillColor('#64748b').font(fonts.regular).fontSize(9)
+        .text('Generated by School Accounts Desk', innerX, sigLineY - 12, { width: innerW - sigBoxW - 12 });
+      doc.fillColor('#94a3b8').font(fonts.regular).fontSize(8)
+        .text('Computer generated verified receipt.', innerX, sigLineY + 2, { width: innerW - sigBoxW - 12 });
+
+      // Right: Principal's Uploaded Signature Image
+      if (principalSigBuffer) {
+        safeDrawPdfImage(doc, principalSigBuffer, sigBoxX + 20, sigAreaTop + 2, {
+          fit: [sigBoxW - 40, 38],
+          align: 'center',
+          valign: 'bottom',
+        });
+      }
+
+      doc.moveTo(sigBoxX, sigLineY).lineTo(sigBoxX + sigBoxW, sigLineY).lineWidth(0.9).stroke('#64748b');
+      doc.fillColor('#334155').font(fonts.bold).fontSize(7.2)
+        .text('PRINCIPAL / AUTHORIZED SIGNATURE', sigBoxX, sigLineY + 5, { width: sigBoxW, align: 'center', lineBreak: false });
+      if (principalName && String(principalName).trim()) {
+        doc.fillColor('#64748b').font(fonts.regular).fontSize(7.5)
+          .text(String(principalName).trim(), sigBoxX, sigLineY + 17, { width: sigBoxW, align: 'center' });
+      }
+
+      doc.end();
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
 function drawSingleInvoicePage(doc, params) {
   const {
     schoolName = 'Ugbekun Schools',
+    tagline = '',
+    address = '',
     branchCode = 'GEN',
+    logoBuffer = null,
+    principalSignatureBuffer = null,
+    principalName = '',
     invoiceNo = 'INV/2026/0001',
     termLabel = 'First Term',
     sessionName = 'Active Session',
@@ -2966,8 +3344,9 @@ function drawSingleInvoicePage(doc, params) {
     schoolBank = null
   } = params
 
+  const fonts = registerUnicodeReceiptFonts(doc)
+
   const primaryColor = '#065f46'   // Dark Emerald Green
-  const accentColor = '#10b981'    // Emerald Green
   const darkColor = '#0f172a'      // Slate-900
   const textMuted = '#475569'      // Slate-600
   const lightBorder = '#cbd5e1'    // Slate-300
@@ -2975,43 +3354,57 @@ function drawSingleInvoicePage(doc, params) {
 
   const totalNum = Number(totalAmount) || 0
   const paidNum = Number(paidAmount) || 0
-  const balanceNum = Number(balanceAmount) || (totalNum - paidNum)
+  const balanceNum = Number(balanceAmount) ?? Math.max(0, totalNum - paidNum)
   const isPaid = status === 'paid' || balanceNum <= 0
   const isPartial = status === 'partial' || (paidNum > 0 && balanceNum > 0)
 
-  // ─── Top Header Section (Y: 30 to 95) ──────────────────────────────────
-  doc.rect(30, 30, 535, 65).fill(primaryColor)
+  // ─── Top Header Section (Y: 30 to 98) ──────────────────────────────────
+  doc.rect(30, 30, 535, 68).fill(primaryColor)
+
+  const leftTextX = logoBuffer ? 96 : 45
+  if (logoBuffer) {
+    doc.roundedRect(42, 41, 44, 44, 6).fill('#ffffff')
+    safeDrawPdfImage(doc, logoBuffer, 45, 44, { fit: [38, 38], align: 'center', valign: 'center' })
+  }
 
   // Left Header Text
   doc.fillColor('#ffffff')
-    .font('Helvetica-Bold')
-    .fontSize(16)
-    .text(schoolName.toUpperCase(), 45, 42, { width: 340, align: 'left' })
+    .font(fonts.bold)
+    .fontSize(14)
+    .text(schoolName.toUpperCase(), leftTextX, 40, { width: 295, align: 'left' })
 
-  doc.font('Helvetica')
-    .fontSize(9)
-    .fillColor('#a7f3d0') // Light emerald green
-    .text(`OFFICIAL FEE INVOICE & DEMAND NOTICE • BRANCH: ${branchCode}`, 45, 64)
+  doc.font(fonts.regular)
+    .fontSize(8.5)
+    .fillColor('#a7f3d0')
+    .text(
+      tagline ? `${tagline} • OFFICIAL FEE INVOICE` : `OFFICIAL FEE INVOICE & DEMAND NOTICE • BRANCH: ${branchCode}`,
+      leftTextX,
+      62,
+      { width: 295 }
+    )
+  if (address) {
+    doc.font(fonts.regular).fontSize(7.5).fillColor('#d1fae5')
+      .text(String(address).slice(0, 75), leftTextX, 76, { width: 295 })
+  }
 
   // Right Header Text (Invoice No & Date)
   doc.fillColor('#ffffff')
-    .font('Helvetica-Bold')
-    .fontSize(12)
-    .text(invoiceNo, 360, 42, { width: 190, align: 'right' })
+    .font(fonts.bold)
+    .fontSize(11)
+    .text(invoiceNo, 360, 42, { width: 192, align: 'right' })
 
-  const issueDateStr = issuedAt ? new Date(issuedAt).toLocaleDateString(undefined, { dateStyle: 'medium' }) : new Date().toLocaleDateString()
-  doc.font('Helvetica')
-    .fontSize(9)
+  const issueDateStr = issuedAt ? new Date(issuedAt).toLocaleDateString('en-GB') : new Date().toLocaleDateString('en-GB')
+  doc.font(fonts.regular)
+    .fontSize(8.5)
     .fillColor('#e2e8f0')
-    .text(`Issued: ${issueDateStr}`, 360, 60, { width: 190, align: 'right' })
-    .text(`Session: ${sessionName || 'Active'}`, 360, 72, { width: 190, align: 'right' })
+    .text(`Issued: ${issueDateStr}`, 360, 60, { width: 192, align: 'right' })
+    .text(`Session: ${sessionName || 'Active'}`, 360, 73, { width: 192, align: 'right' })
 
-  let y = 105
+  let y = 108
 
-  // ─── Status & Due Date Strip (Y: 105 to 135) ───────────────────────────
+  // ─── Status & Due Date Strip ───────────────────────────────────────────
   doc.rect(30, y, 535, 30).fill(lightBg).stroke(lightBorder)
 
-  // Status Badge
   let statusBg = '#fee2e2'
   let statusTextColor = '#991b1b'
   let statusText = 'UNPAID / OUTSTANDING'
@@ -3026,85 +3419,75 @@ function drawSingleInvoicePage(doc, params) {
     statusText = 'PARTIALLY PAID'
   }
 
-  doc.roundedRect(42, y + 6, 130, 18, 4).fill(statusBg)
-  doc.fillColor(statusTextColor).font('Helvetica-Bold').fontSize(8.5)
-    .text(statusText, 42, y + 10, { width: 130, align: 'center' })
+  doc.roundedRect(42, y + 6, 136, 18, 4).fill(statusBg)
+  doc.fillColor(statusTextColor).font(fonts.bold).fontSize(8)
+    .text(statusText, 42, y + 10, { width: 136, align: 'center' })
 
-  // Due Date Notice
-  const dueStr = dueDate ? new Date(dueDate).toLocaleDateString(undefined, { dateStyle: 'medium' }) : 'Due Upon Receipt'
-  doc.fillColor(darkColor).font('Helvetica').fontSize(9)
+  const dueStr = dueDate ? new Date(dueDate).toLocaleDateString('en-GB') : 'Due Upon Receipt'
+  doc.fillColor(darkColor).font(fonts.regular).fontSize(8.5)
     .text('Payment Due Date: ', 320, y + 10, { continued: true })
-    .font('Helvetica-Bold').fillColor(isPaid ? '#166534' : '#b91c1c')
+    .font(fonts.bold).fillColor(isPaid ? '#166534' : '#b91c1c')
     .text(dueStr)
 
   y += 40
 
-  // ─── Student Profile & Billing Metadata (Y: 145 to 215) ────────────────
+  // ─── Student Profile & Billing Metadata ────────────────────────────────
   doc.rect(30, y, 535, 68).stroke(lightBorder)
 
-  // Left Column: Student Details
-  doc.fillColor(textMuted).font('Helvetica').fontSize(8.5)
+  doc.fillColor(textMuted).font(fonts.regular).fontSize(8.5)
     .text('Billed Student:', 45, y + 10)
     .text('Registration No:', 45, y + 28)
     .text('Classroom & Stream:', 45, y + 46)
 
-  doc.fillColor(darkColor).font('Helvetica-Bold').fontSize(9.5)
-    .text(studentName, 140, y + 10)
-    .text(registerNo || 'Pending / N/A', 140, y + 28)
-    .text(`${className} ${sectionName ? `(${sectionName})` : ''}`, 140, y + 46)
+  doc.fillColor(darkColor).font(fonts.bold).fontSize(9)
+    .text(studentName, 145, y + 10, { width: 185 })
+    .text(registerNo || 'Pending / N/A', 145, y + 28)
+    .text(`${className} ${sectionName ? `(${sectionName})` : ''}`, 145, y + 46)
 
-  // Right Column: Invoice Info
-  doc.fillColor(textMuted).font('Helvetica').fontSize(8.5)
+  doc.fillColor(textMuted).font(fonts.regular).fontSize(8.5)
     .text('Academic Term:', 340, y + 10)
     .text('Billing Currency:', 340, y + 28)
     .text('Payment Status:', 340, y + 46)
 
-  doc.fillColor(darkColor).font('Helvetica-Bold').fontSize(9.5)
+  doc.fillColor(darkColor).font(fonts.bold).fontSize(9)
     .text(termLabel || 'Current Term', 430, y + 10)
-    .text('Nigerian Naira (NGN / ₦)', 430, y + 28)
+    .text(`Nigerian Naira (${fonts.currency.trim()})`, 430, y + 28)
     .text(statusText, 430, y + 46)
 
   y += 80
 
-  // ─── Itemized Fee Schedule Table (Y: 225 onwards) ──────────────────────
-  doc.fillColor(primaryColor).font('Helvetica-Bold').fontSize(11).text('ITEMIZED FEE SCHEDULE', 30, y)
-  y += 15
+  // ─── Itemized Fee Schedule Table ───────────────────────────────────────
+  doc.fillColor(primaryColor).font(fonts.bold).fontSize(10.5).text('ITEMIZED FEE SCHEDULE', 30, y)
+  y += 16
 
-  // Table Header Row
-  doc.rect(30, y, 535, 20).fill(primaryColor)
-  doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(8.5)
-    .text('#', 40, y + 6, { width: 25 })
-    .text('FEE ITEM DESCRIPTION', 70, y + 6, { width: 260 })
-    .text('FEE CODE', 340, y + 6, { width: 80 })
-    .text('AMOUNT (₦)', 430, y + 6, { width: 125, align: 'right' })
+  doc.rect(30, y, 535, 22).fill(primaryColor)
+  doc.fillColor('#ffffff').font(fonts.bold).fontSize(8)
+    .text('#', 40, y + 7, { width: 25 })
+    .text('FEE ITEM DESCRIPTION', 70, y + 7, { width: 255 })
+    .text('FEE CODE', 335, y + 7, { width: 80 })
+    .text(`AMOUNT (${fonts.currency.trim()})`, 425, y + 7, { width: 130, align: 'right' })
 
-  y += 20
+  y += 22
 
-  // Table Data Rows
   const rowHeight = 20
   const maxRows = 10
   const renderedItems = items.slice(0, maxRows)
 
   renderedItems.forEach((item, idx) => {
-    if (idx % 2 === 0) {
-      doc.rect(30, y, 535, rowHeight).fill(lightBg)
-    } else {
-      doc.rect(30, y, 535, rowHeight).fill('#ffffff')
-    }
+    doc.rect(30, y, 535, rowHeight).fill(idx % 2 === 0 ? lightBg : '#ffffff')
     doc.rect(30, y, 535, rowHeight).stroke(lightBorder)
 
     const itemAmt = Number(item.amount) || 0
-    doc.fillColor(darkColor).font('Helvetica').fontSize(8.5)
+    doc.fillColor(darkColor).font(fonts.regular).fontSize(8.5)
       .text(String(idx + 1), 40, y + 6, { width: 25 })
-      .text(item.description || 'School Fee Component', 70, y + 6, { width: 260 })
-      .text(item.feeTypeCode || item.code || 'SCH-FEE', 340, y + 6, { width: 80 })
-      .font('Helvetica-Bold')
-      .text(`₦${itemAmt.toLocaleString(undefined, { minimumFractionDigits: 2 })}`, 430, y + 6, { width: 125, align: 'right' })
+      .text(item.description || 'School Fee Component', 70, y + 6, { width: 255 })
+      .text(item.feeTypeCode || item.code || 'SCH-FEE', 335, y + 6, { width: 80 })
+      .font(fonts.bold)
+      .text(formatReceiptMoney(itemAmt, fonts.currency, true), 425, y + 6, { width: 130, align: 'right' })
 
     y += rowHeight
   })
 
-  // Fillers if few items
   if (renderedItems.length < 4) {
     const fillers = 4 - renderedItems.length
     for (let i = 0; i < fillers; i++) {
@@ -3113,79 +3496,94 @@ function drawSingleInvoicePage(doc, params) {
     }
   }
 
-  y += 10
+  y += 12
 
-  // ─── Financial Summary Sub-table ─────────────────────────────────────
-  const summaryBoxWidth = 230
-  const summaryBoxX = 335
-  const summaryHeight = 70
+  // ─── Financial Summary Sub-table ───────────────────────────────────────
+  const summaryBoxWidth = 235
+  const summaryBoxX = 330
+  const summaryHeight = 72
 
   doc.rect(summaryBoxX, y, summaryBoxWidth, summaryHeight).fill(lightBg).stroke(lightBorder)
 
-  doc.fillColor(darkColor).font('Helvetica').fontSize(8.5)
-    .text('Total Invoiced Amount:', summaryBoxX + 15, y + 10)
-    .text('Total Amount Paid:', summaryBoxX + 15, y + 28)
-    .font('Helvetica-Bold').fontSize(9.5)
-    .text('OUTSTANDING BALANCE:', summaryBoxX + 15, y + 48)
+  doc.fillColor(darkColor).font(fonts.regular).fontSize(8.5)
+    .text('Total Invoiced Amount:', summaryBoxX + 12, y + 10)
+    .text('Total Amount Paid:', summaryBoxX + 12, y + 29)
+    .font(fonts.bold).fontSize(9)
+    .text('OUTSTANDING BALANCE:', summaryBoxX + 12, y + 49)
 
-  doc.font('Helvetica-Bold').fontSize(9)
-    .text(`₦${totalNum.toLocaleString(undefined, { minimumFractionDigits: 2 })}`, summaryBoxX + 130, y + 10, { width: 85, align: 'right' })
+  doc.font(fonts.bold).fontSize(8.5)
+    .text(formatReceiptMoney(totalNum, fonts.currency, true), summaryBoxX + 132, y + 10, { width: 92, align: 'right' })
     .fillColor('#166534')
-    .text(`₦${paidNum.toLocaleString(undefined, { minimumFractionDigits: 2 })}`, summaryBoxX + 130, y + 28, { width: 85, align: 'right' })
+    .text(formatReceiptMoney(paidNum, fonts.currency, true), summaryBoxX + 132, y + 29, { width: 92, align: 'right' })
     .fillColor(balanceNum > 0 ? '#b91c1c' : '#166534')
-    .fontSize(10)
-    .text(`₦${balanceNum.toLocaleString(undefined, { minimumFractionDigits: 2 })}`, summaryBoxX + 130, y + 48, { width: 85, align: 'right' })
+    .fontSize(9.5)
+    .text(formatReceiptMoney(balanceNum, fonts.currency, true), summaryBoxX + 132, y + 49, { width: 92, align: 'right' })
 
-  // ─── School Bank Payment Details Box (Left Side) ────────────────────
-  const bankBoxWidth = 295
+  // ─── School Bank Payment Details Box (Left Side) ───────────────────────
+  const bankBoxWidth = 290
   const bankBoxX = 30
   doc.rect(bankBoxX, y, bankBoxWidth, summaryHeight).fill('#f0fdf4').stroke('#86efac')
   doc.rect(bankBoxX, y, 4, summaryHeight).fill(primaryColor)
 
-  doc.fillColor(primaryColor).font('Helvetica-Bold').fontSize(9)
+  doc.fillColor(primaryColor).font(fonts.bold).fontSize(8.5)
     .text('OFFICIAL SCHOOL BANK PAYMENT DETAILS', bankBoxX + 14, y + 8)
 
-  const bankName = schoolBank?.bankName || 'Access Bank / Zenith Bank'
+  const bankName = schoolBank?.bankName || 'Contact School Accounts Desk'
   const acctName = schoolBank?.accountName || schoolName
-  const acctNo = schoolBank?.accountNumber || '0123456789'
+  const acctNo = schoolBank?.accountNumber || '—'
 
-  doc.fillColor(darkColor).font('Helvetica').fontSize(8)
+  doc.fillColor(darkColor).font(fonts.regular).fontSize(8)
     .text(`Bank: ${bankName}`, bankBoxX + 14, y + 24)
     .text(`Account Name: ${acctName}`, bankBoxX + 14, y + 37)
-    .font('Helvetica-Bold').fontSize(9.5)
-    .text(`Account No: ${acctNo}`, bankBoxX + 14, y + 50)
+    .font(fonts.bold).fontSize(9)
+    .text(`Account No: ${acctNo}`, bankBoxX + 14, y + 51)
 
-  y += summaryHeight + 15
+  y += summaryHeight + 16
 
-  // ─── Payment Instructions Notice ─────────────────────────────────────
-  doc.rect(30, y, 535, 45).fill('#fffbeeb0').stroke('#fde68a')
+  // ─── Payment Instructions Notice ───────────────────────────────────────
+  doc.rect(30, y, 535, 45).fill('#fffbeb').stroke('#fde68a')
   doc.rect(30, y, 4, 45).fill('#d97706')
 
-  doc.fillColor('#92400e').font('Helvetica-Bold').fontSize(8.5)
+  doc.fillColor('#92400e').font(fonts.bold).fontSize(8)
     .text('PAYMENT INSTRUCTIONS & POLICIES:', 42, y + 8)
-  doc.font('Helvetica').fontSize(8).fillColor('#78350f')
-    .text(`1. Please quote Invoice No (${invoiceNo}) or Student Reg No (${registerNo || studentName}) as the bank transfer description. 2. Submit payment evidence/receipt to the Bursar\'s Office or upload via Parent Portal for instant reconciliation.`, 42, y + 22, { width: 515 })
+  doc.font(fonts.regular).fontSize(7.8).fillColor('#78350f')
+    .text(`1. Please quote Invoice No (${invoiceNo}) or Student Reg No (${registerNo || studentName}) as the bank transfer description. 2. Submit payment evidence/receipt to the Bursar's Office or download your verified receipt via the Parent Portal.`, 42, y + 21, { width: 515 })
 
-  y += 65
-
-  // ─── Signatures Block ────────────────────────────────────────────────
-  const sigY = 705
+  // ─── Signatures Block ──────────────────────────────────────────────────
+  const sigY = 710
   doc.moveTo(40, sigY).lineTo(220, sigY).stroke(lightBorder)
   doc.moveTo(375, sigY).lineTo(555, sigY).stroke(lightBorder)
 
-  doc.fillColor(textMuted).font('Helvetica').fontSize(8)
-    .text('BURSAR / ACCOUNTS OFFICER', 40, sigY + 5, { width: 180, align: 'center' })
-    .text('AUTHORIZED SCHOOL STAMP', 375, sigY + 5, { width: 180, align: 'center' })
+  if (principalSignatureBuffer) {
+    safeDrawPdfImage(doc, principalSignatureBuffer, 395, sigY - 42, {
+      fit: [140, 38],
+      align: 'center',
+      valign: 'bottom',
+    })
+  }
 
-  // ─── Footer ──────────────────────────────────────────────────────────
-  doc.moveTo(30, 755).lineTo(565, 755).stroke('#e2e8f0')
+  doc.fillColor(textMuted).font(fonts.bold).fontSize(7.5)
+    .text('BURSAR / ACCOUNTS OFFICER', 40, sigY + 6, { width: 180, align: 'center' })
+    .text('PRINCIPAL / AUTHORIZED SIGNATURE', 375, sigY + 6, { width: 180, align: 'center' })
+  if (principalName) {
+    doc.fillColor(textMuted).font(fonts.regular).fontSize(7.5)
+      .text(principalName, 375, sigY + 17, { width: 180, align: 'center' })
+  }
 
-  doc.fillColor(textMuted).font('Helvetica').fontSize(7.5)
-    .text('This is an official computer-generated student financial invoice issued by the Ugbekun 2.0 Management System.', 30, 765, { align: 'center', width: 535 })
-    .text(`© ${new Date().getFullYear()} ${schoolName}. All rights reserved.`, 30, 775, { align: 'center', width: 535 })
+  // ─── Footer ────────────────────────────────────────────────────────────
+  doc.moveTo(30, 758).lineTo(565, 758).stroke('#e2e8f0')
+
+  doc.fillColor(textMuted).font(fonts.regular).fontSize(7.5)
+    .text('This is an official computer-generated student financial invoice issued by the Ugbekun 2.0 Management System.', 30, 766, { align: 'center', width: 535 })
+    .text(`© ${new Date().getFullYear()} ${schoolName}. All rights reserved.`, 30, 777, { align: 'center', width: 535 })
 }
 
-function generateSingleInvoicePdf(params) {
+async function generateSingleInvoicePdf(params) {
+  const [logoBuffer, principalSignatureBuffer] = await Promise.all([
+    params.logoBuffer ? Promise.resolve(params.logoBuffer) : fetchImage(params.logoUrl),
+    params.principalSignatureBuffer ? Promise.resolve(params.principalSignatureBuffer) : fetchImage(params.principalSignatureUrl),
+  ]);
+
   return new Promise((resolve, reject) => {
     try {
       const doc = new PDFDocument({
@@ -3202,7 +3600,7 @@ function generateSingleInvoicePdf(params) {
       doc.on('end', () => resolve(Buffer.concat(chunks)))
       doc.on('error', reject)
 
-      drawSingleInvoicePage(doc, params)
+      drawSingleInvoicePage(doc, { ...params, logoBuffer, principalSignatureBuffer })
       doc.end()
     } catch (err) {
       reject(err)
@@ -3210,11 +3608,19 @@ function generateSingleInvoicePdf(params) {
   })
 }
 
-function generateBatchClassInvoicesPdf(params) {
+async function generateBatchClassInvoicesPdf(params) {
+  const [logoBuffer, principalSignatureBuffer] = await Promise.all([
+    params.logoBuffer ? Promise.resolve(params.logoBuffer) : fetchImage(params.logoUrl),
+    params.principalSignatureBuffer ? Promise.resolve(params.principalSignatureBuffer) : fetchImage(params.principalSignatureUrl),
+  ]);
+
   return new Promise((resolve, reject) => {
     try {
       const {
         schoolName = 'Ugbekun Schools',
+        tagline = '',
+        address = '',
+        principalName = '',
         branchCode = 'GEN',
         className = 'Classroom',
         sectionName = '',
@@ -3250,6 +3656,11 @@ function generateBatchClassInvoicesPdf(params) {
 
         const invoiceParams = {
           schoolName,
+          tagline,
+          address,
+          principalName,
+          logoBuffer,
+          principalSignatureBuffer,
           branchCode,
           className,
           sectionName,
@@ -3413,6 +3824,7 @@ export {
   generateCommentBasedReportCardPdf,
   generateBatchClassReportCardsPdf,
   generateSingleInvoicePdf,
+  generateFeeReceiptPdf,
   generateBatchClassInvoicesPdf,
   generateStudentIdCardPdf,
   generateStaffIdCardPdf,
@@ -3430,6 +3842,7 @@ export default {
   generateCommentBasedReportCardPdf,
   generateBatchClassReportCardsPdf,
   generateSingleInvoicePdf,
+  generateFeeReceiptPdf,
   generateBatchClassInvoicesPdf,
   generateStudentIdCardPdf,
   generateStaffIdCardPdf,
