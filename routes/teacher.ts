@@ -100,6 +100,7 @@ import {
   getTeacherClassCredentials,
   exportTeacherClassCredentialsPdf,
   batchGradeHomework,
+  autoGradeHomework,
 } from '../controllers/teacher';
 import { importCbtQuestions, aiGenerateCbtQuestions, extractQuestionDrafts, bulkSaveQuestionBank } from '../controllers/admin/adminExamCbtController';
 import { getPublicSchoolInfo } from '../controllers/publicTenant';
@@ -197,6 +198,7 @@ router.post('/homeworks/upload', upload.single('file'), uploadHomeworkMaterial);
 router.get('/homeworks/:id/submissions', getHomeworkSubmissions);
 router.post('/homeworks/submissions/:id/grade', gradeHomeworkSubmission);
 router.post('/homeworks/:id/batch-grade', batchGradeHomework);
+router.post('/homeworks/:id/auto-grade', autoGradeHomework);
 
 // Online Exams & CBT
 router.get('/online-exams', getOnlineExams);

@@ -4,22 +4,22 @@ import path from 'path';
 import prisma from '../../lib/prisma';
 import gamificationService from '../../lib/gamificationService';
 import { uploadBase64File } from '../../lib/cloudinary';
+import {
+  parseHomeworkQuestions,
+  computeHomeworkMaxMarks,
+  gradeHomeworkAnswers,
+} from '../../lib/homeworkGrading';
 
-function parseQuestions(raw: any): any[] {
-  if (!raw) return [];
-  if (Array.isArray(raw)) return raw;
-  if (typeof raw === 'string') {
-    try {
-      const parsed = JSON.parse(raw);
-      return parseQuestions(parsed);
-    } catch {
-      return [];
-    }
-  }
-  if (typeof raw === 'object' && Array.isArray((raw as any).questions)) {
-    return (raw as any).questions;
-  }
-  return [];
+function isBlankOfflinePlaceholder(sub: any): boolean {
+  if (!sub) return false;
+  if (sub.score !== null && sub.score !== undefined) return false;
+  const ans = sub.answers;
+  return (
+    Array.isArray(ans) &&
+    ans.length === 1 &&
+    ans[0]?.submissionType === 'OFFLINE_ENTRY' &&
+    !ans[0]?.fileUrl
+  );
 }
 
 /**
@@ -42,18 +42,13 @@ export async function submitHomework(req: Request, res: Response): Promise<Respo
         studentId: req.studentId,
       },
     });
-    if (existing) {
+    const replacingPlaceholder = existing && isBlankOfflinePlaceholder(existing);
+    if (existing && !replacingPlaceholder) {
       return res.status(400).json({ success: false, message: 'You have already submitted this homework.' });
     }
 
-    const questions = parseQuestions(homework.questions);
-    let totalScore = 0;
-    let maxPossibleScore = 0;
-    let hasManual = false;
-
     const formattedAnswers = Array.isArray(answers) ? [...answers] : [];
     if (fileUrl) {
-      hasManual = true;
       formattedAnswers.push({
         submissionType: 'FILE_UPLOAD',
         fileUrl,
@@ -63,44 +58,45 @@ export async function submitHomework(req: Request, res: Response): Promise<Respo
       });
     }
 
-    if (questions.length > 0) {
-      for (const q of questions) {
-        const qPoints = Number(q.points || q.marks || 1);
-        maxPossibleScore += qPoints;
+    const gradeResult = gradeHomeworkAnswers(homework.questions, formattedAnswers, Boolean(fileUrl));
+    const storedAnswers = formattedAnswers.length > 0 ? formattedAnswers : [{ notes: notes || 'Submitted' }];
+    const finalScore = gradeResult.autoGradable ? gradeResult.totalScore : null;
+    const finalFeedback = gradeResult.feedbackSummary;
 
-        const studentAns = formattedAnswers.find((a: any) => String(a.questionId) === String(q.id));
-        const typeUpper = String(q.type || q.questionType || '').toUpperCase();
-
-        if (typeUpper === 'MCQ' || typeUpper === 'TF') {
-          const expected = String(q.correctAnswer || q.correctOption || '').trim().toLowerCase();
-          const actual = String(studentAns?.answerText || '').trim().toLowerCase();
-
-          if (actual && expected && actual === expected) {
-            totalScore += qPoints;
-          }
-        } else {
-          hasManual = true;
-        }
-      }
-    } else {
-      hasManual = true;
-    }
-
-    const submission = await prisma.homeworkSubmission.create({
-      data: {
-        homeworkId: homework.id,
-        studentId: req.studentId,
-        answers: formattedAnswers.length > 0 ? formattedAnswers : [{ notes: notes || 'Submitted' }],
-        score: hasManual ? null : totalScore,
-        feedback: hasManual ? 'Pending teacher review & grading.' : `Auto-graded: ${totalScore}/${maxPossibleScore}`,
-      },
-    });
+    const submission = replacingPlaceholder
+      ? await prisma.homeworkSubmission.update({
+          where: { id: existing!.id },
+          data: {
+            answers: storedAnswers,
+            score: finalScore,
+            feedback: finalFeedback,
+          },
+        })
+      : await prisma.homeworkSubmission.create({
+          data: {
+            homeworkId: homework.id,
+            studentId: req.studentId,
+            answers: storedAnswers,
+            score: finalScore,
+            feedback: finalFeedback,
+          },
+        });
 
     gamificationService
       .checkHomeworkSubmissionEarly(prisma, req.studentId, submission.id, req.branchId)
       .catch((err: any) => console.error('[Gamification] Error in early homework submission check:', err.message));
 
-    return res.json({ success: true, submission, message: 'Homework submitted successfully.' });
+    return res.json({
+      success: true,
+      submission,
+      autoGraded: gradeResult.autoGradable,
+      autoScore: gradeResult.objectiveScore,
+      maxScore: gradeResult.maxPossibleScore || computeHomeworkMaxMarks(homework.questions),
+      gradingBreakdown: gradeResult,
+      message: gradeResult.autoGradable
+        ? `Homework submitted and auto-graded: ${gradeResult.totalScore}/${gradeResult.maxPossibleScore}!`
+        : 'Homework submitted successfully.',
+    });
   } catch (error) {
     console.error('[STUDENT] Homework submission error:', error);
     return res.status(500).json({ success: false, message: 'Failed to submit homework.' });
@@ -129,7 +125,8 @@ export async function getHomeworkDetail(req: Request, res: Response): Promise<Re
       return res.status(404).json({ success: false, message: 'Homework assignment not found.' });
     }
 
-    const submission = homework.submissions[0] || null;
+    const rawSub = homework.submissions[0] || null;
+    const submission = rawSub && isBlankOfflinePlaceholder(rawSub) ? null : rawSub;
     let studentFileAttachment: any = null;
     if (submission && Array.isArray(submission.answers)) {
       const fAns = (submission.answers as any[]).find((a: any) => a?.fileUrl || a?.submissionType === 'FILE_UPLOAD');
@@ -142,12 +139,21 @@ export async function getHomeworkDetail(req: Request, res: Response): Promise<Re
       }
     }
 
-    const questions = parseQuestions(homework.questions);
-    const questionsMeta = typeof homework.questions === 'object' && homework.questions !== null ? (homework.questions as any) : null;
+    const questions = parseHomeworkQuestions(homework.questions);
+    const questionsMeta =
+      typeof homework.questions === 'object' && homework.questions !== null && !Array.isArray(homework.questions)
+        ? (homework.questions as any)
+        : null;
     const attachmentUrl = questionsMeta?.attachmentUrl || null;
     const attachmentName = questionsMeta?.attachmentName || null;
-    const submissionMode = questionsMeta?.submissionMode || (attachmentUrl ? 'FILE_UPLOAD' : (questions.length > 0 ? 'ONLINE_QUESTIONS' : 'OFFLINE'));
-    const maxMarks = questionsMeta?.maxMarks || 20;
+    const submissionMode =
+      questionsMeta?.submissionMode ||
+      (attachmentUrl ? 'FILE_UPLOAD' : questions.length > 0 ? 'ONLINE_QUESTIONS' : 'OFFLINE');
+    const maxMarks = computeHomeworkMaxMarks(homework.questions, 20);
+    const gradingBreakdown =
+      submission && questions.length > 0
+        ? gradeHomeworkAnswers(homework.questions, submission.answers, Boolean(studentFileAttachment))
+        : null;
 
     return res.json({
       success: true,
@@ -165,10 +171,13 @@ export async function getHomeworkDetail(req: Request, res: Response): Promise<Re
         maxMarks,
         submitted: !!submission,
         fileAttachment: studentFileAttachment,
-        submission: submission ? {
-          ...submission,
-          fileAttachment: studentFileAttachment,
-        } : null,
+        gradingBreakdown,
+        submission: submission
+          ? {
+              ...submission,
+              fileAttachment: studentFileAttachment,
+            }
+          : null,
       },
     });
   } catch (error) {

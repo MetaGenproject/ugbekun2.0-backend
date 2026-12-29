@@ -1,5 +1,11 @@
 import { Request, Response } from 'express';
 import prisma from '../../lib/prisma';
+import {
+  normalizeQuestionType,
+  resolveExpectedAnswerText,
+  parseHomeworkQuestions,
+  gradeHomeworkAnswers,
+} from '../../lib/homeworkGrading';
 
 async function snapshotFromBank(ids: number[], branchId?: number) {
   if (!ids.length) return { questions: [], items: [] as any[] };
@@ -14,21 +20,30 @@ async function snapshotFromBank(ids: number[], branchId?: number) {
       class: { select: { id: true, name: true } },
     },
   });
-  const questions = items.map((item) => ({
-    id: item.id,
-    questionText: item.questionText,
-    type: item.questionType === 'mcq' ? 'MCQ' : item.questionType?.toUpperCase() || 'MCQ',
-    questionType: item.questionType,
-    options: item.options,
-    correctAnswer: item.correctOption,
-    correctOption: item.correctOption,
-    points: item.marks,
-    marks: item.marks,
-    subjectId: item.subjectId,
-    classId: item.classId,
-    termName: item.termName,
-    topic: item.topic,
-  }));
+  const questions = items.map((item) => {
+    const normType = normalizeQuestionType({ questionType: item.questionType });
+    const resolvedCorrect = resolveExpectedAnswerText({
+      type: normType,
+      questionType: item.questionType,
+      options: item.options,
+      correctOption: item.correctOption,
+    });
+    return {
+      id: item.id,
+      questionText: item.questionText,
+      type: normType,
+      questionType: item.questionType,
+      options: item.options,
+      correctAnswer: resolvedCorrect || item.correctOption,
+      correctOption: item.correctOption,
+      points: item.marks,
+      marks: item.marks,
+      subjectId: item.subjectId,
+      classId: item.classId,
+      termName: item.termName,
+      topic: item.topic,
+    };
+  });
   return { questions, items };
 }
 
@@ -182,6 +197,44 @@ export async function gradeAdminHomeworkSubmission(req: Request, res: Response):
   } catch (error) {
     console.error('[ADMIN] Grade homework submission error:', error);
     return res.status(500).json({ success: false, message: 'Failed to save grade.' });
+  }
+}
+
+export async function autoGradeAdminHomework(req: Request, res: Response): Promise<Response | void> {
+  try {
+    const homework = await prisma.homework.findFirst({
+      where: { id: Number(req.params.id), branchId: req.branchId },
+    });
+    if (!homework) {
+      return res.status(404).json({ success: false, message: 'Homework not found.' });
+    }
+    const questions = parseHomeworkQuestions(homework.questions);
+    if (questions.length === 0) {
+      return res.status(400).json({ success: false, message: 'This homework has no online questions to auto-grade.' });
+    }
+    const submissions = await prisma.homeworkSubmission.findMany({ where: { homeworkId: homework.id } });
+    let gradedCount = 0;
+    for (const sub of submissions) {
+      const answers = Array.isArray(sub.answers) ? (sub.answers as any[]) : [];
+      if (!answers.some((a) => a && a.questionId !== undefined)) continue;
+      const hasFile = answers.some((a) => a && (a.fileUrl || a.submissionType === 'FILE_UPLOAD'));
+      const result = gradeHomeworkAnswers(homework.questions, answers, hasFile);
+      if (result.autoGradable) {
+        await prisma.homeworkSubmission.update({
+          where: { id: sub.id },
+          data: { score: result.totalScore, feedback: result.feedbackSummary },
+        });
+        gradedCount++;
+      }
+    }
+    return res.json({
+      success: true,
+      gradedCount,
+      message: gradedCount > 0 ? `Auto-graded ${gradedCount} online submission(s).` : 'No online objective submissions to auto-grade.',
+    });
+  } catch (error) {
+    console.error('[ADMIN] Auto-grade homework error:', error);
+    return res.status(500).json({ success: false, message: 'Failed to auto-grade submissions.' });
   }
 }
 

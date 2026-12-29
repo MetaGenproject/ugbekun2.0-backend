@@ -235,6 +235,7 @@ import {
   createAdminHomework,
   getAdminHomeworkSubmissions,
   gradeAdminHomeworkSubmission,
+  autoGradeAdminHomework,
   deleteAdminHomework,
 } from '../controllers/admin/adminHomeworkController';
 
@@ -695,6 +696,7 @@ router.get('/homeworks', getAdminHomeworks);
 router.post('/homeworks', createAdminHomework);
 router.get('/homeworks/:id/submissions', getAdminHomeworkSubmissions);
 router.post('/homeworks/submissions/:id/grade', gradeAdminHomeworkSubmission);
+router.post('/homeworks/:id/auto-grade', autoGradeAdminHomework);
 router.delete('/homeworks/:id', deleteAdminHomework);
 
 // ============================================================================

@@ -14,6 +14,24 @@ import {
 import { mapQuestionBankWrite } from '../../lib/questionDraftService';
 import { snapshotFromBank } from '../admin/adminHomeworkController';
 import { uploadBase64File } from '../../lib/cloudinary';
+import { resolveBranchActiveSessionId } from '../../lib/sessionResolver';
+import {
+  parseHomeworkQuestions,
+  computeHomeworkMaxMarks,
+  gradeHomeworkAnswers,
+} from '../../lib/homeworkGrading';
+
+function isBlankOfflinePlaceholder(sub: any): boolean {
+  if (!sub) return false;
+  if (sub.score !== null && sub.score !== undefined) return false;
+  const ans = sub.answers;
+  return (
+    Array.isArray(ans) &&
+    ans.length === 1 &&
+    ans[0]?.submissionType === 'OFFLINE_ENTRY' &&
+    !ans[0]?.fileUrl
+  );
+}
 
 /**
  * GET /api/teacher/homeworks
@@ -22,8 +40,7 @@ import { uploadBase64File } from '../../lib/cloudinary';
 export async function getHomeworks(req: Request, res: Response): Promise<Response | void> {
   try {
     const { classId, subjectId } = (req.query || {}) as any;
-    const globalSetting = await prisma.globalSettings.findFirst();
-    const sessionId = globalSetting?.sessionId || 5;
+    const sessionId = await resolveBranchActiveSessionId(prisma, req.branchId);
 
     const authorisedClassIds = await getTeacherAuthorisedClassIds(prisma, req.teacherId);
     if (authorisedClassIds.length === 0) {
@@ -66,25 +83,29 @@ export async function getHomeworks(req: Request, res: Response): Promise<Respons
       include: {
         class: { select: { id: true, name: true } },
         subject: { select: { id: true, name: true } },
-        submissions: { select: { id: true, score: true } },
+        submissions: { select: { id: true, score: true, answers: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
 
     const homeworks = rawHomeworks.map((hw) => {
-      const qMeta = (hw.questions && typeof hw.questions === 'object' && !Array.isArray(hw.questions))
-        ? (hw.questions as any)
-        : null;
-      const resolvedQuestions = qMeta?.questions || (Array.isArray(hw.questions) ? hw.questions : []);
-      const submissionsList = Array.isArray(hw.submissions) ? hw.submissions : [];
+      const qMeta =
+        hw.questions && typeof hw.questions === 'object' && !Array.isArray(hw.questions)
+          ? (hw.questions as any)
+          : null;
+      const resolvedQuestions = parseHomeworkQuestions(hw.questions);
+      const submissionsList = (Array.isArray(hw.submissions) ? hw.submissions : []).filter(
+        (s) => !isBlankOfflinePlaceholder(s)
+      );
       const submissionsCount = submissionsList.length;
       const markedCount = submissionsList.filter((s) => s.score !== null && s.score !== undefined).length;
+      const resolvedMaxMarks = computeHomeworkMaxMarks(hw.questions, 20);
 
       return {
         ...hw,
         className: hw.class?.name || 'Class',
         subjectName: hw.subject?.name || 'Subject',
-        maxMarks: qMeta?.maxMarks || 20,
+        maxMarks: resolvedMaxMarks,
         submissionMode: qMeta?.submissionMode || (resolvedQuestions.length > 0 ? 'ONLINE_QUESTIONS' : 'OFFLINE'),
         attachmentUrl: qMeta?.attachmentUrl || null,
         attachmentName: qMeta?.attachmentName || null,
@@ -138,8 +159,7 @@ export async function createHomework(req: Request, res: Response): Promise<Respo
   }
 
   try {
-    const globalSetting = await prisma.globalSettings.findFirst();
-    const sessionId = globalSetting?.sessionId || 5;
+    const sessionId = await resolveBranchActiveSessionId(prisma, req.branchId);
     let ids: number[] = [];
     let snapshot: any = null;
 
@@ -357,10 +377,12 @@ export async function getHomeworkSubmissions(req: Request, res: Response): Promi
 
     const isPastDue = new Date() > new Date(homework.dueDate);
 
-    const maxScore = (homework.questions as any)?.maxMarks || 20;
+    const parsedQuestions = parseHomeworkQuestions(homework.questions);
+    const maxScore = computeHomeworkMaxMarks(homework.questions, 20);
 
     const studentRoster = enrolls.map((e) => {
-      const sub = submissionMap.get(e.student.id);
+      const rawSub = submissionMap.get(e.student.id);
+      const sub = rawSub && isBlankOfflinePlaceholder(rawSub) ? null : rawSub;
       let fileUrl = null;
       let fileName = null;
       let submissionType = 'ONLINE';
@@ -373,6 +395,8 @@ export async function getHomeworkSubmissions(req: Request, res: Response): Promi
               fileUrl = fileItem.fileUrl || fileItem.fileAttachment?.fileUrl;
               fileName = fileItem.fileName || fileItem.fileAttachment?.fileName || 'Uploaded Assignment';
               submissionType = 'FILE_UPLOAD';
+            } else if (sub.answers[0]?.submissionType) {
+              submissionType = sub.answers[0].submissionType;
             }
           } else {
             fileUrl = (sub.answers as any).fileUrl || (sub.answers as any).fileAttachment?.fileUrl || null;
@@ -381,6 +405,16 @@ export async function getHomeworkSubmissions(req: Request, res: Response): Promi
           }
         }
       }
+
+      const hasOnlineAnswers =
+        Boolean(sub) &&
+        parsedQuestions.length > 0 &&
+        Array.isArray(sub?.answers) &&
+        sub.answers.some((a: any) => a && a.questionId !== undefined);
+
+      const gradingBreakdown = hasOnlineAnswers
+        ? gradeHomeworkAnswers(homework.questions, sub.answers, Boolean(fileUrl))
+        : null;
 
       let status = 'NOT_SUBMITTED';
       if (sub) {
@@ -411,6 +445,7 @@ export async function getHomeworkSubmissions(req: Request, res: Response): Promi
         fileAttachment: fileUrl ? { fileUrl, fileName: fileName || 'Uploaded Assignment', fileType: 'file' } : null,
         submissionType,
         answers: sub?.answers || null,
+        gradingBreakdown,
       };
     });
 
@@ -425,9 +460,9 @@ export async function getHomeworkSubmissions(req: Request, res: Response): Promi
         subjectName: homework.subject.name,
         attachmentUrl: (homework.questions as any)?.attachmentUrl || null,
         attachmentName: (homework.questions as any)?.attachmentName || null,
-        submissionMode: (homework.questions as any)?.submissionMode || 'ONLINE',
+        submissionMode: (homework.questions as any)?.submissionMode || (parsedQuestions.length > 0 ? 'ONLINE_QUESTIONS' : 'OFFLINE'),
         maxMarks: maxScore,
-        questions: (homework.questions as any)?.questions || homework.questions,
+        questions: parsedQuestions,
       },
       submissions: studentRoster,
     });
@@ -444,11 +479,37 @@ export async function gradeHomeworkSubmission(req: Request, res: Response): Prom
   const { id } = req.params;
   const { score, feedback } = req.body;
   try {
+    const existing = await prisma.homeworkSubmission.findUnique({
+      where: { id: Number(id) },
+      include: { homework: true },
+    });
+    if (!existing || existing.homework.branchId !== req.branchId) {
+      return res.status(404).json({ success: false, message: 'Submission not found.' });
+    }
+    const allowed = await canTeacherUseClassSubject(
+      prisma,
+      req.teacherId,
+      existing.homework.classId,
+      existing.homework.subjectId
+    );
+    if (!allowed) {
+      return res.status(403).json({
+        success: false,
+        message: 'You can only grade assignments for your authorised class and subject.',
+      });
+    }
+
+    const numericScore =
+      score !== undefined && score !== null && score !== '' ? Number(score) : null;
+    if (numericScore !== null && (!Number.isFinite(numericScore) || numericScore < 0)) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid non-negative score.' });
+    }
+
     const submission = await prisma.homeworkSubmission.update({
       where: { id: Number(id) },
       data: {
-        score: score !== undefined && score !== null ? Number(score) : null,
-        feedback: feedback || null,
+        score: numericScore,
+        feedback: feedback !== undefined ? feedback || null : existing.feedback,
       },
     });
 
@@ -460,6 +521,89 @@ export async function gradeHomeworkSubmission(req: Request, res: Response): Prom
   } catch (error) {
     console.error('[TEACHER] Grade homework submission error:', error);
     return res.status(500).json({ success: false, message: 'Failed to save grade/feedback.' });
+  }
+}
+
+/**
+ * POST /api/teacher/homeworks/:id/auto-grade
+ * Re-runs objective auto-grading (MCQ & True/False) across all online student submissions
+ * for this homework, saving scores immediately for objective-only assignments.
+ */
+export async function autoGradeHomework(req: Request, res: Response): Promise<Response | void> {
+  const { id } = req.params;
+  try {
+    const homeworkId = Number(id);
+    const homework = await prisma.homework.findFirst({
+      where: { id: homeworkId, branchId: req.branchId },
+    });
+    if (!homework) {
+      return res.status(404).json({ success: false, message: 'Homework not found.' });
+    }
+    const allowed = await canTeacherUseClassSubject(prisma, req.teacherId, homework.classId, homework.subjectId);
+    if (!allowed) {
+      return res.status(403).json({
+        success: false,
+        message: 'You can only auto-grade assignments for your authorised class and subject.',
+      });
+    }
+
+    const questions = parseHomeworkQuestions(homework.questions);
+    if (questions.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'This assignment has no online questions to auto-grade.',
+      });
+    }
+
+    const submissions = await prisma.homeworkSubmission.findMany({
+      where: { homeworkId },
+    });
+
+    let gradedCount = 0;
+    let skippedOffline = 0;
+    for (const sub of submissions) {
+      if (isBlankOfflinePlaceholder(sub)) {
+        skippedOffline++;
+        continue;
+      }
+      const answers = Array.isArray(sub.answers) ? (sub.answers as any[]) : [];
+      const hasOnline = answers.some((a) => a && a.questionId !== undefined);
+      if (!hasOnline) {
+        skippedOffline++;
+        continue;
+      }
+      const hasFile = answers.some((a) => a && (a.fileUrl || a.submissionType === 'FILE_UPLOAD'));
+      const result = gradeHomeworkAnswers(homework.questions, answers, hasFile);
+
+      if (result.autoGradable) {
+        await prisma.homeworkSubmission.update({
+          where: { id: sub.id },
+          data: {
+            score: result.totalScore,
+            feedback: result.feedbackSummary,
+          },
+        });
+        gradedCount++;
+      } else if (result.objectiveCount > 0 && sub.score === null) {
+        await prisma.homeworkSubmission.update({
+          where: { id: sub.id },
+          data: { feedback: result.feedbackSummary },
+        });
+      }
+    }
+
+    return res.json({
+      success: true,
+      gradedCount,
+      skippedOffline,
+      message:
+        gradedCount > 0
+          ? `Auto-graded ${gradedCount} online submission(s) successfully.`
+          : 'No ungraded online objective submissions found to auto-grade.',
+    });
+  } catch (error: any) {
+    console.error('[TEACHER] Auto-grade homework error:', error);
+    return res.status(500).json({ success: false, message: error.message || 'Failed to auto-grade submissions.' });
   }
 }
 
@@ -478,8 +622,8 @@ export async function batchGradeHomework(req: Request, res: Response): Promise<R
 
   try {
     const homeworkId = Number(id);
-    const homework = await prisma.homework.findUnique({
-      where: { id: homeworkId },
+    const homework = await prisma.homework.findFirst({
+      where: { id: homeworkId, branchId: req.branchId },
     });
     if (!homework) {
       return res.status(404).json({ success: false, message: 'Homework not found.' });
@@ -497,8 +641,12 @@ export async function batchGradeHomework(req: Request, res: Response): Promise<R
     for (const g of grades) {
       if (!g.studentId) continue;
       const sId = Number(g.studentId);
-      const score = g.score !== undefined && g.score !== null && g.score !== '' ? Number(g.score) : null;
-      const feedback = g.feedback || null;
+      const rawScore = g.score;
+      const score = rawScore !== undefined && rawScore !== null && rawScore !== '' ? Number(rawScore) : null;
+      if (score !== null && (!Number.isFinite(score) || score < 0)) {
+        continue;
+      }
+      const feedback = g.feedback ? String(g.feedback).trim() : null;
 
       const existing = await prisma.homeworkSubmission.findFirst({
         where: { homeworkId, studentId: sId },
@@ -507,26 +655,38 @@ export async function batchGradeHomework(req: Request, res: Response): Promise<R
       if (existing) {
         await prisma.homeworkSubmission.update({
           where: { id: existing.id },
-          data: { score, feedback },
+          data: {
+            score,
+            feedback: feedback ?? existing.feedback,
+          },
         });
-      } else {
+        updatedCount++;
+      } else if (score !== null) {
+        // Only create an offline-entry submission when a real numeric score is provided
         await prisma.homeworkSubmission.create({
           data: {
             homeworkId,
             studentId: sId,
             answers: [{ submissionType: 'OFFLINE_ENTRY', note: 'Marked by teacher' }],
             score,
-            feedback,
+            feedback: feedback || 'Marked by teacher',
           },
         });
+        updatedCount++;
       }
-      updatedCount++;
+    }
+
+    if (updatedCount === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please enter a valid numeric score before saving.',
+      });
     }
 
     return res.json({
       success: true,
       updatedCount,
-      message: `Saved marks for ${updatedCount} students successfully.`,
+      message: `Saved marks for ${updatedCount} student(s) successfully.`,
     });
   } catch (error: any) {
     console.error('[TEACHER] Batch grade homework error:', error);
