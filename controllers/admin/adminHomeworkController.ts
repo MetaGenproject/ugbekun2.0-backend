@@ -1,9 +1,11 @@
 import { Request, Response } from 'express';
 import prisma from '../../lib/prisma';
+import { resolveBranchActiveSessionId } from '../../lib/sessionResolver';
 import {
   normalizeQuestionType,
   resolveExpectedAnswerText,
   parseHomeworkQuestions,
+  computeHomeworkMaxMarks,
   gradeHomeworkAnswers,
 } from '../../lib/homeworkGrading';
 
@@ -50,9 +52,8 @@ async function snapshotFromBank(ids: number[], branchId?: number) {
 export async function getAdminHomeworks(req: Request, res: Response): Promise<Response | void> {
   try {
     const { classId, subjectId, termName } = (req.query || {}) as any;
-    const globalSetting = await prisma.globalSettings.findFirst();
-    const sessionId = globalSetting?.sessionId || 5;
-    const homeworks = await prisma.homework.findMany({
+    const sessionId = await resolveBranchActiveSessionId(prisma, req.branchId);
+    const rawHomeworks = await prisma.homework.findMany({
       where: {
         branchId: req.branchId,
         sessionId,
@@ -63,10 +64,15 @@ export async function getAdminHomeworks(req: Request, res: Response): Promise<Re
       include: {
         class: { select: { id: true, name: true } },
         subject: { select: { id: true, name: true } },
-        submissions: { select: { id: true } },
+        submissions: { select: { id: true, score: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
+    const homeworks = rawHomeworks.map((hw) => ({
+      ...hw,
+      maxMarks: computeHomeworkMaxMarks(hw.questions, 20),
+      questions: parseHomeworkQuestions(hw.questions),
+    }));
     return res.json({ success: true, homeworks });
   } catch (error) {
     console.error('[ADMIN] Get homeworks error:', error);
@@ -166,11 +172,30 @@ export async function getAdminHomeworkSubmissions(req: Request, res: Response): 
     });
 
     const enrolledStudents = enrollments.map((e) => e.student).filter(Boolean);
+    const parsedQuestions = parseHomeworkQuestions(homework.questions);
+    const maxMarks = computeHomeworkMaxMarks(homework.questions, 20);
+
+    const enrichedSubmissions = submissions.map((sub) => {
+      const answers = Array.isArray(sub.answers) ? (sub.answers as any[]) : [];
+      const hasFile = answers.some((a) => a && (a.fileUrl || a.submissionType === 'FILE_UPLOAD'));
+      const hasOnlineAnswers = parsedQuestions.length > 0 && answers.some((a) => a && a.questionId !== undefined);
+      const gradingBreakdown = hasOnlineAnswers
+        ? gradeHomeworkAnswers(homework.questions, answers, hasFile)
+        : null;
+      return {
+        ...sub,
+        gradingBreakdown,
+      };
+    });
 
     return res.json({
       success: true,
-      homework,
-      submissions,
+      homework: {
+        ...homework,
+        maxMarks,
+        questions: parsedQuestions,
+      },
+      submissions: enrichedSubmissions,
       enrolledStudents,
     });
   } catch (error) {
@@ -183,10 +208,21 @@ export async function gradeAdminHomeworkSubmission(req: Request, res: Response):
   const { id } = req.params;
   const { score, feedback } = req.body;
   try {
+    const existing = await prisma.homeworkSubmission.findUnique({
+      where: { id: Number(id) },
+      include: { homework: { select: { branchId: true } } },
+    });
+    if (!existing || existing.homework.branchId !== req.branchId) {
+      return res.status(404).json({ success: false, message: 'Submission not found.' });
+    }
+    const numericScore = score !== null && score !== undefined && score !== '' ? Number(score) : null;
+    if (numericScore !== null && (!Number.isFinite(numericScore) || numericScore < 0)) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid non-negative score.' });
+    }
     const submission = await prisma.homeworkSubmission.update({
       where: { id: Number(id) },
       data: {
-        score: score !== null && score !== undefined && score !== '' ? Number(score) : null,
+        score: numericScore,
         feedback: feedback !== undefined ? feedback : null,
       },
       include: {
@@ -197,6 +233,65 @@ export async function gradeAdminHomeworkSubmission(req: Request, res: Response):
   } catch (error) {
     console.error('[ADMIN] Grade homework submission error:', error);
     return res.status(500).json({ success: false, message: 'Failed to save grade.' });
+  }
+}
+
+export async function batchGradeAdminHomework(req: Request, res: Response): Promise<Response | void> {
+  const homeworkId = Number(req.params.id);
+  const { grades } = req.body || {};
+  if (!Array.isArray(grades) || grades.length === 0) {
+    return res.status(400).json({ success: false, message: 'grades array is required.' });
+  }
+  try {
+    const homework = await prisma.homework.findFirst({
+      where: { id: homeworkId, branchId: req.branchId },
+    });
+    if (!homework) {
+      return res.status(404).json({ success: false, message: 'Homework not found.' });
+    }
+
+    let updatedCount = 0;
+    for (const g of grades) {
+      if (!g.studentId) continue;
+      const studentId = Number(g.studentId);
+      const score = g.score !== undefined && g.score !== null && g.score !== '' ? Number(g.score) : null;
+      if (score === null || !Number.isFinite(score) || score < 0) continue;
+      const feedback = g.feedback ? String(g.feedback).trim() : 'Marked by Admin';
+
+      const existing = await prisma.homeworkSubmission.findFirst({
+        where: { homeworkId, studentId },
+      });
+      if (existing) {
+        await prisma.homeworkSubmission.update({
+          where: { id: existing.id },
+          data: { score, feedback },
+        });
+      } else {
+        await prisma.homeworkSubmission.create({
+          data: {
+            homeworkId,
+            studentId,
+            answers: [{ submissionType: 'OFFLINE_ENTRY', note: feedback }],
+            score,
+            feedback,
+          },
+        });
+      }
+      updatedCount++;
+    }
+
+    if (updatedCount === 0) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid numeric score before saving.' });
+    }
+
+    return res.json({
+      success: true,
+      updatedCount,
+      message: `Saved score for ${updatedCount} student(s).`,
+    });
+  } catch (error) {
+    console.error('[ADMIN] Batch grade homework error:', error);
+    return res.status(500).json({ success: false, message: 'Failed to save student score.' });
   }
 }
 
